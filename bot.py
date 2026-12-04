@@ -544,6 +544,13 @@ DASHBOARD_HTML = """
     let chessGame = null;
     let autoPlayTimer = null;
 
+    // Takes SERVER.com and explicitly builds https://SERVER.com + "/" + WHATEVER
+    function buildAssetUrl(serverDomain, whateverPath) {
+      const cleanServer = serverDomain.replace(/^https?:\\/\\//, '').replace(/\\/+$/, '');
+      const cleanPath = whateverPath.replace(/^\\/+/, '');
+      return 'https://' + cleanServer + '/' + cleanPath;
+    }
+
     function loadCSS(href) {
       const l = document.createElement('link');
       l.rel = 'stylesheet';
@@ -562,14 +569,16 @@ DASHBOARD_HTML = """
     }
 
     async function bootChessGUI() {
-      const U = 'https://unpkg.com';
-      loadCSS(U + '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css');
+      const SERVER = 'unpkg.com';
+      const PIECE_SERVER = 'chessboardjs.com';
 
-      await loadScript(U + 'jquery@3.7.1/dist/jquery.min.js');
-      await loadScript(U + 'chess.js@0.10.3/chess.min.js');
-      await loadScript(U + '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js');
+      loadCSS(buildAssetUrl(SERVER, '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css'));
 
-      const pieceUrl = 'https://chessboardjs.com' + 'img/chesspieces/wikipedia/{piece}.png';
+      await loadScript(buildAssetUrl(SERVER, 'jquery@3.7.1/dist/jquery.min.js'));
+      await loadScript(buildAssetUrl(SERVER, 'chess.js@0.10.3/chess.min.js'));
+      await loadScript(buildAssetUrl(SERVER, '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js'));
+
+      const pieceUrl = buildAssetUrl(PIECE_SERVER, 'img/chesspieces/wikipedia/{piece}.png');
 
       chessGame = new Chess();
       board = Chessboard('board', {
@@ -918,3 +927,4 @@ def update_config():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
+
