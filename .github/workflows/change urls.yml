@@ -1,0 +1,26 @@
+name: Fix chess.js CDN path
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch-bot-py:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Replace chess.min.js with chess.js in bot.py
+        run: |
+          sed -i 's|chess.js@0.10.3/chess.min.js|chess.js@0.10.3/chess.js|g' bot.py
+
+      - name: Commit and push change
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bot.py
+          git diff --staged --quiet || git commit -m "Fix chess.js unpkg filename"
+          git push
