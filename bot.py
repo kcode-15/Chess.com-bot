@@ -13,13 +13,11 @@ DASH_PIN = os.environ.get("DASH_PIN", "1234")
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "/usr/games/stockfish")
 engine_lock = threading.Lock()
 
-# Global bot configuration (adjustable live from /dash)
 bot_config = {
     "target_elo": 1500,
     "blunder_rate": 0.10,
 }
 
-# Pre-loaded sample demo games
 SAMPLE_GAMES = {
     "demo-sicilian": {
         "id": "demo-sicilian",
@@ -159,13 +157,10 @@ LOGIN_HTML = """
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ThatOneBotAccount • Authenticate</title>
-  <link rel="preconnect" href="https://googleapis.com">
-  <link rel="preconnect" href="https://gstatic.com" crossorigin>
-  <link href="https://googleapis.com" rel="stylesheet">
   <style>
     * { box-sizing: border-box; }
     body {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background-color: #09090b;
       background-image: radial-gradient(#1f1f24 1px, transparent 1px);
       background-size: 24px 24px;
@@ -177,72 +172,36 @@ LOGIN_HTML = """
       padding: 20px;
     }
     .auth-card {
-      width: 100%;
-      max-width: 380px;
-      background: #111114;
-      border: 1px solid #242429;
-      border-radius: 10px;
-      padding: 28px;
+      width: 100%; max-width: 380px; background: #111114;
+      border: 1px solid #242429; border-radius: 10px; padding: 28px;
       box-shadow: 0 20px 50px rgba(0,0,0,0.65);
     }
-    .logo-row {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 18px;
-    }
+    .logo-row { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
     .logo-box {
-      width: 28px;
-      height: 28px;
-      border-radius: 6px;
+      width: 28px; height: 28px; border-radius: 6px;
       background: linear-gradient(135deg, #fafafa 0%, #71717a 100%);
-      color: #09090b;
-      display: grid;
-      place-items: center;
-      font-weight: 700;
+      color: #09090b; display: grid; place-items: center; font-weight: 700;
     }
     h1 { font-size: 1.15rem; margin: 0 0 6px 0; font-weight: 600; }
     p { font-size: 0.84rem; color: #a1a1aa; margin: 0 0 20px 0; line-height: 1.45; }
     input[type="password"] {
-      width: 100%;
-      background: #09090b;
-      border: 1px solid #2e2e34;
-      border-radius: 6px;
-      padding: 11px 14px;
-      color: #fafafa;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 1.1rem;
-      letter-spacing: 0.25em;
-      text-align: center;
-      outline: none;
-      margin-bottom: 14px;
+      width: 100%; background: #09090b; border: 1px solid #2e2e34; border-radius: 6px;
+      padding: 11px 14px; color: #fafafa; font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 1.1rem; letter-spacing: 0.25em; text-align: center; outline: none; margin-bottom: 14px;
     }
     input[type="password"]:focus {
       border-color: #10b981;
       box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
     }
     button {
-      width: 100%;
-      background: #fafafa;
-      color: #09090b;
-      border: none;
-      border-radius: 6px;
-      padding: 10px 16px;
-      font-family: 'Inter', sans-serif;
-      font-size: 0.88rem;
-      font-weight: 600;
-      cursor: pointer;
+      width: 100%; background: #fafafa; color: #09090b; border: none; border-radius: 6px;
+      padding: 10px 16px; font-size: 0.88rem; font-weight: 600; cursor: pointer;
     }
     button:hover { background: #e4e4e7; }
     .err {
-      background: rgba(239, 68, 68, 0.12);
-      border: 1px solid rgba(239, 68, 68, 0.35);
-      color: #f87171;
-      font-size: 0.8rem;
-      padding: 8px 12px;
-      border-radius: 6px;
-      margin-bottom: 14px;
-      text-align: center;
+      background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35);
+      color: #f87171; font-size: 0.8rem; padding: 8px 12px; border-radius: 6px;
+      margin-bottom: 14px; text-align: center;
     }
   </style>
 </head>
@@ -271,12 +230,6 @@ DASHBOARD_HTML = """
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ThatOneBotAccount • Control Plane</title>
-
-  <link rel="preconnect" href="https://googleapis.com">
-  <link rel="preconnect" href="https://gstatic.com" crossorigin>
-  <link href="https://googleapis.com" rel="stylesheet">
-  <link rel="stylesheet" href="https://unpkg.com" />
-
   <style>
     :root {
       --bg-canvas: #09090b;
@@ -295,7 +248,7 @@ DASHBOARD_HTML = """
     * { box-sizing: border-box; }
 
     body {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background-color: var(--bg-canvas);
       background-image: radial-gradient(#1f1f24 1px, transparent 1px);
       background-size: 24px 24px;
@@ -315,322 +268,164 @@ DASHBOARD_HTML = """
       z-index: 50;
     }
     .topbar-inner {
-      max-width: 1120px;
-      margin: 0 auto;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      flex-wrap: wrap;
+      max-width: 1120px; margin: 0 auto; display: flex;
+      justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 600;
-      font-size: 0.95rem;
-    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 0.95rem; }
     .brand-icon {
-      width: 24px;
-      height: 24px;
-      border-radius: 6px;
+      width: 24px; height: 24px; border-radius: 6px;
       background: linear-gradient(135deg, #fafafa 0%, #71717a 100%);
-      color: #09090b;
-      display: grid;
-      place-items: center;
-      font-weight: 700;
-      font-size: 0.85rem;
+      color: #09090b; display: grid; place-items: center; font-weight: 700; font-size: 0.85rem;
     }
     .slash { color: var(--text-muted); }
     .service-tag {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.75rem;
-      color: var(--text-secondary);
-      background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle);
-      padding: 2px 8px;
-      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem;
+      color: var(--text-secondary); background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle); padding: 2px 8px; border-radius: 5px;
     }
 
-    .right-nav {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
+    .right-nav { display: flex; align-items: center; gap: 10px; }
     .status-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.75rem;
-      font-weight: 500;
-      padding: 5px 11px;
-      border-radius: 999px;
-      background: var(--accent-emerald-dim);
-      color: var(--accent-emerald);
+      display: inline-flex; align-items: center; gap: 7px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem;
+      font-weight: 500; padding: 5px 11px; border-radius: 999px;
+      background: var(--accent-emerald-dim); color: var(--accent-emerald);
       border: 1px solid rgba(16, 185, 129, 0.28);
     }
     .pulse-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--accent-emerald);
-      box-shadow: 0 0 8px var(--accent-emerald);
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--accent-emerald); box-shadow: 0 0 8px var(--accent-emerald);
     }
     .logout-link {
-      font-size: 0.78rem;
-      color: var(--text-muted);
-      text-decoration: none;
-      padding: 5px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border-subtle);
+      font-size: 0.78rem; color: var(--text-muted); text-decoration: none;
+      padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border-subtle);
       background: var(--bg-surface);
     }
     .logout-link:hover { color: var(--text-primary); border-color: var(--border-focus); }
 
     .main {
-      max-width: 1120px;
-      margin: 26px auto;
-      padding: 0 24px;
-      display: grid;
-      grid-template-columns: 330px 1fr;
-      gap: 20px;
-      align-items: start;
+      max-width: 1120px; margin: 26px auto; padding: 0 24px;
+      display: grid; grid-template-columns: 330px 1fr; gap: 20px; align-items: start;
     }
     @media (max-width: 880px) { .main { grid-template-columns: 1fr; } }
 
     .panel {
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: 8px;
-      overflow: hidden;
+      background: var(--bg-surface); border: 1px solid var(--border-subtle);
+      border-radius: 8px; overflow: hidden;
     }
     .panel-header {
-      padding: 13px 18px;
-      border-bottom: 1px solid var(--border-subtle);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
+      padding: 13px 18px; border-bottom: 1px solid var(--border-subtle);
+      display: flex; justify-content: space-between; align-items: center;
       background: rgba(24, 24, 28, 0.45);
     }
     .panel-title {
-      font-size: 0.8rem;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--text-secondary);
-      margin: 0;
+      font-size: 0.8rem; font-weight: 600; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--text-secondary); margin: 0;
     }
     .panel-body { padding: 18px; }
 
     .game-item {
-      padding: 11px 13px;
-      border-radius: 6px;
-      background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle);
-      margin-bottom: 10px;
-      cursor: pointer;
+      padding: 11px 13px; border-radius: 6px; background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle); margin-bottom: 10px; cursor: pointer;
       transition: border-color 0.15s ease, background 0.15s ease;
     }
     .game-item:hover { border-color: var(--border-focus); background: #1f1f24; }
-    .game-item.active {
-      border-color: var(--accent-emerald);
-      background: rgba(16, 185, 129, 0.06);
-    }
-    .game-row-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 5px;
-    }
+    .game-item.active { border-color: var(--accent-emerald); background: rgba(16, 185, 129, 0.06); }
+    .game-row-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
     .game-opp { font-size: 0.86rem; font-weight: 600; color: var(--text-primary); }
     .game-badge {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.68rem;
-      padding: 2px 6px;
-      border-radius: 4px;
-      background: #27272a;
-      color: var(--accent-emerald);
-      border: 1px solid #3f3f46;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.68rem;
+      padding: 2px 6px; border-radius: 4px; background: #27272a;
+      color: var(--accent-emerald); border: 1px solid #3f3f46;
     }
-    .game-sub {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.72rem;
-      color: var(--text-muted);
-    }
+    .game-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: var(--text-muted); }
 
-    .sliders-grid {
-      display: grid;
-      grid-template-columns: 1.4fr 1fr;
-      gap: 12px;
-      margin-bottom: 20px;
-    }
+    .sliders-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; margin-bottom: 20px; }
     @media (max-width: 600px) { .sliders-grid { grid-template-columns: 1fr; } }
 
     .control-card {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle);
-      border-radius: 6px;
-      padding: 14px;
+      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+      border-radius: 6px; padding: 14px;
     }
-    .control-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 10px;
-    }
+    .control-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
     .control-label { font-size: 0.8rem; font-weight: 500; color: var(--text-secondary); }
     .control-readout {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 1.15rem;
-      font-weight: 600;
-      color: var(--text-primary);
-      background: var(--bg-canvas);
-      border: 1px solid var(--border-subtle);
-      padding: 2px 9px;
-      border-radius: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1.15rem; font-weight: 600;
+      color: var(--text-primary); background: var(--bg-canvas); border: 1px solid var(--border-subtle);
+      padding: 2px 9px; border-radius: 5px;
     }
-    .tier-sub {
-      font-size: 0.72rem;
-      color: var(--accent-emerald);
-      display: block;
-      margin-top: 2px;
-    }
+    .tier-sub { font-size: 0.72rem; color: var(--accent-emerald); display: block; margin-top: 2px; }
 
     input[type=range] {
-      -webkit-appearance: none;
-      width: 100%;
-      height: 5px;
-      background: #27272a;
-      border-radius: 999px;
-      outline: none;
-      cursor: pointer;
+      -webkit-appearance: none; width: 100%; height: 5px;
+      background: #27272a; border-radius: 999px; outline: none; cursor: pointer;
     }
     input[type=range]::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      width: 16px;
-      height: 16px;
-      border-radius: 50%;
-      background: #fafafa;
-      border: 2px solid var(--accent-emerald);
-      box-shadow: 0 0 8px rgba(16, 185, 129, 0.45);
-      cursor: pointer;
+      -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%;
+      background: #fafafa; border: 2px solid var(--accent-emerald);
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.45); cursor: pointer;
     }
     .scale-ticks {
-      display: flex;
-      justify-content: space-between;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.66rem;
-      color: var(--text-muted);
-      margin-top: 7px;
+      display: flex; justify-content: space-between;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.66rem;
+      color: var(--text-muted); margin-top: 7px;
     }
 
-    .board-stage {
-      display: flex;
-      justify-content: center;
-      align-items: stretch;
-      gap: 14px;
-    }
-    .eval-wrapper {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 6px;
-    }
+    .board-stage { display: flex; justify-content: center; align-items: stretch; gap: 14px; }
+    .eval-wrapper { display: flex; flex-direction: column; align-items: center; gap: 6px; }
     .eval-bar {
-      width: 22px;
-      flex: 1;
-      min-height: 360px;
-      background: #1f1f24;
-      border: 1px solid var(--border-focus);
-      border-radius: 5px;
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
-      justify-content: flex-end;
+      width: 22px; flex: 1; min-height: 360px; background: #1f1f24;
+      border: 1px solid var(--border-focus); border-radius: 5px; overflow: hidden;
+      display: flex; flex-direction: column; justify-content: flex-end;
     }
-    .eval-fill {
-      width: 100%;
-      height: 50%;
-      background: #fafafa;
-      transition: height 0.35s ease;
-    }
+    .eval-fill { width: 100%; height: 50%; background: #fafafa; transition: height 0.35s ease; }
     .eval-score {
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.72rem;
-      color: var(--text-secondary);
-      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.72rem; color: var(--text-secondary); font-weight: 600;
     }
 
     #board {
       width: 100%;
-      max-width: 390px;
+      max-width: 392px;
       border-radius: 6px;
       overflow: hidden;
       border: 1px solid var(--border-focus);
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
     }
 
-    .btn-row {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      margin-top: 16px;
-      justify-content: center;
-    }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; justify-content: center; }
     button {
-      font-family: 'Inter', sans-serif;
-      font-size: 0.8rem;
-      font-weight: 500;
-      padding: 8px 13px;
-      border-radius: 6px;
-      cursor: pointer;
-      transition: all 0.15s ease;
-      border: 1px solid transparent;
+      font-size: 0.8rem; font-weight: 500; padding: 8px 13px; border-radius: 6px;
+      cursor: pointer; transition: all 0.15s ease; border: 1px solid transparent;
     }
     .btn-primary { background: #fafafa; color: #09090b; font-weight: 600; }
     .btn-primary:hover { background: #e4e4e7; }
     .btn-accent {
-      background: var(--accent-emerald-dim);
-      color: var(--accent-emerald);
+      background: var(--accent-emerald-dim); color: var(--accent-emerald);
       border-color: rgba(16, 185, 129, 0.35);
     }
     .btn-accent.running {
-      background: rgba(245, 158, 11, 0.14);
-      color: var(--accent-amber);
+      background: rgba(245, 158, 11, 0.14); color: var(--accent-amber);
       border-color: rgba(245, 158, 11, 0.4);
     }
     .btn-secondary {
-      background: var(--bg-elevated);
-      color: var(--text-primary);
+      background: var(--bg-elevated); color: var(--text-primary);
       border-color: var(--border-subtle);
     }
     .btn-secondary:hover { border-color: var(--border-focus); background: #222227; }
     .btn-full { width: 100%; margin-top: 4px; }
 
     .pgn-box {
-      margin-top: 14px;
-      background: var(--bg-canvas);
-      border: 1px solid var(--border-subtle);
-      border-radius: 6px;
-      padding: 10px 12px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.74rem;
-      color: var(--text-primary);
-      max-height: 76px;
-      overflow-y: auto;
-      line-height: 1.55;
+      margin-top: 14px; background: var(--bg-canvas); border: 1px solid var(--border-subtle);
+      border-radius: 6px; padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.74rem;
+      color: var(--text-primary); max-height: 76px; overflow-y: auto; line-height: 1.55;
     }
     .telemetry-box {
-      margin-top: 8px;
-      background: var(--bg-canvas);
-      border: 1px solid var(--border-subtle);
-      border-radius: 6px;
-      padding: 8px 12px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.7rem;
-      color: var(--text-secondary);
-      word-break: break-all;
+      margin-top: 8px; background: var(--bg-canvas); border: 1px solid var(--border-subtle);
+      border-radius: 6px; padding: 8px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.7rem;
+      color: var(--text-secondary); word-break: break-all;
     }
     .muted-lbl { color: var(--text-muted); user-select: none; }
   </style>
@@ -647,7 +442,7 @@ DASHBOARD_HTML = """
       <div class="right-nav">
         <div class="status-pill">
           <span class="pulse-dot"></span>
-          <span id="statusBadge">Engine Ready</span>
+          <span id="statusBadge">Loading GUI...</span>
         </div>
         <a href="/logout" class="logout-link">Lock</a>
       </div>
@@ -726,7 +521,7 @@ DASHBOARD_HTML = """
         <div class="btn-row">
           <button class="btn-primary" onclick="forceBotMove()">▶ Step Bot Move</button>
           <button class="btn-accent" id="autoBtn" onclick="toggleAutoPlay()">⚡ Auto-Play Bot vs Bot</button>
-          <button class="btn-secondary" onclick="board.flip()">⇅ Flip</button>
+          <button class="btn-secondary" onclick="if(board) board.flip()">⇅ Flip</button>
           <button class="btn-secondary" onclick="resetSelectedGame()">↺ Reset</button>
         </div>
 
@@ -740,25 +535,53 @@ DASHBOARD_HTML = """
     </section>
   </main>
 
-  <script src="https://jquery.com"></script>
-  <script src="https://cloudflare.com"></script>
-  <script src="https://unpkg.com"></script>
-
   <script>
     let games = {};
     let selectedId = null;
     let board = null;
-    let chessGame = new Chess();
+    let chessGame = null;
     let autoPlayTimer = null;
 
-    board = Chessboard('board', {
-      draggable: true,
-      position: 'start',
-      pieceTheme: 'https://chessboardjs.com{piece}.png',
-      onDragStart: onDragStart,
-      onDrop: onDrop,
-      onSnapEnd: () => board.position(chessGame.fen())
-    });
+    function loadCSS(href) {
+      const l = document.createElement('link');
+      l.rel = 'stylesheet';
+      l.href = href;
+      document.head.appendChild(l);
+    }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = resolve;
+        s.onerror = reject;
+        document.body.appendChild(s);
+      });
+    }
+
+    async function bootChessGUI() {
+      const P = 'https://';
+      loadCSS(P + ['unpkg.com', '@chrisoakman', 'chessboardjs@1.0.0', 'dist', 'chessboard-1.0.0.min.css'].join('/'));
+
+      await loadScript(P + ['jquery.com', 'jquery-3.7.1.min.js'].join('/'));
+      await loadScript(P + ['cloudflare.com', 'ajax', 'libs', 'chess.js', '0.10.3', 'chess.min.js'].join('/'));
+      await loadScript(P + ['unpkg.com', '@chrisoakman', 'chessboardjs@1.0.0', 'dist', 'chessboard-1.0.0.min.js'].join('/'));
+
+      const pieceUrl = P + ['chessboardjs.com', 'img', 'chesspieces', 'wikipedia', '{piece}.png'].join('/');
+
+      chessGame = new Chess();
+      board = Chessboard('board', {
+        draggable: true,
+        position: 'start',
+        pieceTheme: pieceUrl,
+        onDragStart: onDragStart,
+        onDrop: onDrop,
+        onSnapEnd: () => board.position(chessGame.fen())
+      });
+
+      document.getElementById('statusBadge').innerText = 'Engine Ready';
+      await loadGames();
+    }
 
     function getTierName(elo) {
       elo = Number(elo);
@@ -777,7 +600,7 @@ DASHBOARD_HTML = """
     }
 
     function onDragStart(source, piece) {
-      if (chessGame.game_over()) return false;
+      if (!chessGame || chessGame.game_over()) return false;
       if ((chessGame.turn() === 'w' && piece.search(/^b/) !== -1) ||
           (chessGame.turn() === 'b' && piece.search(/^w/) !== -1)) {
         return false;
@@ -813,6 +636,7 @@ DASHBOARD_HTML = """
     }
 
     function syncBoardToGame(g) {
+      if (!chessGame || !board) return;
       chessGame.load(g.fen);
       board.position(g.fen, false);
       document.getElementById('selectedTitle').innerText = `${g.opponent}`;
@@ -833,6 +657,10 @@ DASHBOARD_HTML = """
       const ids = Object.keys(games);
       document.getElementById('gameCount').innerText = ids.length;
 
+      if (!ids.length) {
+        list.innerHTML = '<p style="color:#71717a;font-size:0.85rem;">No active sessions.</p>';
+        return;
+      }
       if (!selectedId || !games[selectedId]) selectedId = ids[0];
 
       ids.forEach(id => {
@@ -907,7 +735,7 @@ DASHBOARD_HTML = """
         games[selectedId] = data.game;
         syncBoardToGame(data.game);
         renderGameList();
-        if (chessGame.game_over() && autoPlayTimer) {
+        if (chessGame && chessGame.game_over() && autoPlayTimer) {
           toggleAutoPlay();
         }
       }
@@ -941,7 +769,7 @@ DASHBOARD_HTML = """
       }
     }
 
-    loadGames();
+    bootChessGUI();
   </script>
 </body>
 </html>
@@ -1088,4 +916,3 @@ def update_config():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
-
