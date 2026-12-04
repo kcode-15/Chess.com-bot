@@ -13,11 +13,13 @@ DASH_PIN = os.environ.get("DASH_PIN", "1234")
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "/usr/games/stockfish")
 engine_lock = threading.Lock()
 
+# Global bot configuration (adjustable live from /dash)
 bot_config = {
     "target_elo": 1500,
     "blunder_rate": 0.10,
 }
 
+# Pre-loaded sample demo games
 SAMPLE_GAMES = {
     "demo-sicilian": {
         "id": "demo-sicilian",
@@ -560,14 +562,14 @@ DASHBOARD_HTML = """
     }
 
     async function bootChessGUI() {
-      const P = 'https://';
-      loadCSS(P + ['unpkg.com', '@chrisoakman', 'chessboardjs@1.0.0', 'dist', 'chessboard-1.0.0.min.css'].join('/'));
+      const U = 'https://unpkg.com';
+      loadCSS(U + '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css');
 
-      await loadScript(P + ['jquery.com', 'jquery-3.7.1.min.js'].join('/'));
-      await loadScript(P + ['cloudflare.com', 'ajax', 'libs', 'chess.js', '0.10.3', 'chess.min.js'].join('/'));
-      await loadScript(P + ['unpkg.com', '@chrisoakman', 'chessboardjs@1.0.0', 'dist', 'chessboard-1.0.0.min.js'].join('/'));
+      await loadScript(U + 'jquery@3.7.1/dist/jquery.min.js');
+      await loadScript(U + 'chess.js@0.10.3/chess.min.js');
+      await loadScript(U + '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js');
 
-      const pieceUrl = P + ['chessboardjs.com', 'img', 'chesspieces', 'wikipedia', '{piece}.png'].join('/');
+      const pieceUrl = 'https://chessboardjs.com' + 'img/chesspieces/wikipedia/{piece}.png';
 
       chessGame = new Chess();
       board = Chessboard('board', {
