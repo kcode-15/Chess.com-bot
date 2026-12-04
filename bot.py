@@ -10,23 +10,50 @@ app = Flask(__name__)
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "/usr/games/stockfish")
 engine_lock = threading.Lock()
 
-# Global bot configuration (adjustable live from /dash from 100 to 3190)
+# Global bot configuration (adjustable live from /dash)
 bot_config = {
     "target_elo": 1500,
     "blunder_rate": 0.10,
 }
 
-# In-memory store of active games
-active_games = {
-    "demo-game-1": {
-        "id": "demo-game-1",
-        "opponent": "You (Human)",
-        "bot_color": "black",
+# Pre-loaded sample demo games
+SAMPLE_GAMES = {
+    "demo-sicilian": {
+        "id": "demo-sicilian",
+        "opponent": "Demo • Sicilian Najdorf",
+        "fen": "rnbqkb1r/1p2pppp/p2p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R w KQkq - 0 6",
+        "initial_fen": "rnbqkb1r/1p2pppp/p2p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R w KQkq - 0 6",
+        "status": "LIVE",
+        "last_move": "5...a6 (Book)",
+        "history": ["1. e4", "c5", "2. Nf3", "d6", "3. d4", "cxd4", "4. Nxd4", "Nf6", "5. Nc3", "a6"],
+        "eval_cp": 35,
+        "eval_text": "+0.4",
+    },
+    "demo-lucena": {
+        "id": "demo-lucena",
+        "opponent": "Demo • Rook Endgame",
+        "fen": "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
+        "initial_fen": "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
+        "status": "LIVE",
+        "last_move": "Setup (Lucena)",
+        "history": [],
+        "eval_cp": 650,
+        "eval_text": "+6.5",
+    },
+    "demo-standard": {
+        "id": "demo-standard",
+        "opponent": "You (Standard Match)",
         "fen": chess.STARTING_FEN,
+        "initial_fen": chess.STARTING_FEN,
         "status": "LIVE",
         "last_move": "None",
-    }
+        "history": [],
+        "eval_cp": 20,
+        "eval_text": "+0.2",
+    },
 }
+
+active_games = {k: dict(v, history=list(v["history"])) for k, v in SAMPLE_GAMES.items()}
 
 engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
 engine.configure({
@@ -39,7 +66,6 @@ engine.configure({
 def set_engine_elo(elo: int) -> int:
     clamped = max(100, min(3190, int(elo)))
     bot_config["target_elo"] = clamped
-
     native_elo = max(1320, clamped)
     with engine_lock:
         engine.configure({
@@ -47,6 +73,24 @@ def set_engine_elo(elo: int) -> int:
             "UCI_Elo": native_elo,
         })
     return clamped
+
+def evaluate_position(board: chess.Board) -> tuple[int, str]:
+    """Returns (white_centric_cp, formatted_label) using a fast Stockfish check."""
+    if board.is_checkmate():
+        winner = "0-1" if board.turn == chess.WHITE else "1-0"
+        return (-10000 if board.turn == chess.WHITE else 10000), f"Mate ({winner})"
+    if board.is_game_over():
+        return 0, "0.0 (Draw)"
+
+    with engine_lock:
+        info = engine.analyse(board, chess.engine.Limit(time=0.04))
+    score = info["score"].white()
+    if score.is_mate():
+        m = score.mate()
+        cp = 9500 if m > 0 else -9500
+        return cp, f"M{abs(m)}" if m > 0 else f"-M{abs(m)}"
+    cp = score.score(mate_score=9500) or 0
+    return cp, f"{cp / 100:+.1f}"
 
 def choose_move(board: chess.Board) -> tuple[chess.Move, str]:
     legal_moves = list(board.legal_moves)
@@ -67,15 +111,34 @@ def choose_move(board: chess.Board) -> tuple[chess.Move, str]:
                     )
                 candidates = [entry["pv"][0] for entry in info if "pv" in entry and entry["pv"]]
                 if candidates:
-                    return candidates[-1], f"weak_move_{elo}"
-            return random.choice(legal_moves), f"beginner_random_{elo}"
+                    return candidates[-1], f"weak_{elo}"
+            return random.choice(legal_moves), f"random_{elo}"
 
     if random.random() < bot_config["blunder_rate"]:
         return random.choice(legal_moves), "blunder"
 
     with engine_lock:
-        result = engine.play(board, chess.engine.Limit(time=0.1))
-    return result.move, f"stockfish_{elo}"
+        result = engine.play(board, chess.engine.Limit(time=0.08))
+    return result.move, f"sf_{elo}"
+
+def apply_move_and_record(game: dict, move: chess.Move, tag: str):
+    board = chess.Board(game["fen"])
+    move_num = board.fullmove_number
+    is_white = board.turn == chess.WHITE
+    san = board.san(move)
+    board.push(move)
+
+    prefix = f"{move_num}. " if is_white else (f"{move_num}... " if not game["history"] else "")
+    game["history"].append(f"{prefix}{san}")
+    game["fen"] = board.fen()
+    game["last_move"] = f"{san} ({tag})"
+
+    cp, label = evaluate_position(board)
+    game["eval_cp"] = cp
+    game["eval_text"] = label
+
+    if board.is_game_over():
+        game["status"] = f"DONE ({board.result()})"
 
 DASHBOARD_HTML = """
 <!DOCTYPE html>
@@ -85,14 +148,10 @@ DASHBOARD_HTML = """
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ThatOneBotAccount • Control Plane</title>
 
-  <!-- Fonts: Inter + JetBrains Mono (Render Dashboard Aesthetic) -->
   <link rel="preconnect" href="https://googleapis.com">
   <link rel="preconnect" href="https://gstatic.com" crossorigin>
   <link href="https://googleapis.com" rel="stylesheet">
-
-  <!-- Chessboard.js CSS -->
-  <link rel="stylesheet"
-        href="https://unpkg.com" />
+  <link rel="stylesheet" href="https://unpkg.com" />
 
   <style>
     :root {
@@ -106,7 +165,7 @@ DASHBOARD_HTML = """
       --text-muted: #71717a;
       --accent-emerald: #10b981;
       --accent-emerald-dim: rgba(16, 185, 129, 0.12);
-      --accent-indigo: #6366f1;
+      --accent-amber: #f59e0b;
     }
 
     * { box-sizing: border-box; }
@@ -122,9 +181,8 @@ DASHBOARD_HTML = """
       min-height: 100vh;
     }
 
-    /* Top Navbar */
     .topbar {
-      background: rgba(9, 9, 11, 0.85);
+      background: rgba(9, 9, 11, 0.88);
       backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border-subtle);
       padding: 14px 28px;
@@ -133,11 +191,13 @@ DASHBOARD_HTML = """
       z-index: 50;
     }
     .topbar-inner {
-      max-width: 1080px;
+      max-width: 1120px;
       margin: 0 auto;
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
     }
     .brand {
       display: flex;
@@ -145,7 +205,6 @@ DASHBOARD_HTML = """
       gap: 10px;
       font-weight: 600;
       font-size: 0.95rem;
-      letter-spacing: -0.01em;
     }
     .brand-icon {
       width: 24px;
@@ -155,14 +214,13 @@ DASHBOARD_HTML = """
       color: #09090b;
       display: grid;
       place-items: center;
-      font-family: 'JetBrains Mono', monospace;
       font-weight: 700;
-      font-size: 0.8rem;
+      font-size: 0.85rem;
     }
-    .slash { color: var(--text-muted); font-weight: 400; }
+    .slash { color: var(--text-muted); }
     .service-tag {
       font-family: 'JetBrains Mono', monospace;
-      font-size: 0.78rem;
+      font-size: 0.75rem;
       color: var(--text-secondary);
       background: var(--bg-elevated);
       border: 1px solid var(--border-subtle);
@@ -170,7 +228,6 @@ DASHBOARD_HTML = """
       border-radius: 5px;
     }
 
-    /* Live Status Pill */
     .status-pill {
       display: inline-flex;
       align-items: center;
@@ -192,19 +249,16 @@ DASHBOARD_HTML = """
       box-shadow: 0 0 8px var(--accent-emerald);
     }
 
-    /* Main Grid Layout */
     .main {
-      max-width: 1080px;
-      margin: 28px auto;
+      max-width: 1120px;
+      margin: 26px auto;
       padding: 0 24px;
       display: grid;
-      grid-template-columns: 340px 1fr;
+      grid-template-columns: 330px 1fr;
       gap: 20px;
       align-items: start;
     }
-    @media (max-width: 860px) {
-      .main { grid-template-columns: 1fr; }
-    }
+    @media (max-width: 880px) { .main { grid-template-columns: 1fr; } }
 
     .panel {
       background: var(--bg-surface);
@@ -213,7 +267,7 @@ DASHBOARD_HTML = """
       overflow: hidden;
     }
     .panel-header {
-      padding: 14px 18px;
+      padding: 13px 18px;
       border-bottom: 1px solid var(--border-subtle);
       display: flex;
       justify-content: space-between;
@@ -221,20 +275,17 @@ DASHBOARD_HTML = """
       background: rgba(24, 24, 28, 0.45);
     }
     .panel-title {
-      font-size: 0.82rem;
+      font-size: 0.8rem;
       font-weight: 600;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--text-secondary);
       margin: 0;
     }
-    .panel-body {
-      padding: 18px;
-    }
+    .panel-body { padding: 18px; }
 
-    /* Game List Items */
     .game-item {
-      padding: 12px 14px;
+      padding: 11px 13px;
       border-radius: 6px;
       background: var(--bg-elevated);
       border: 1px solid var(--border-subtle);
@@ -242,10 +293,7 @@ DASHBOARD_HTML = """
       cursor: pointer;
       transition: border-color 0.15s ease, background 0.15s ease;
     }
-    .game-item:hover {
-      border-color: var(--border-focus);
-      background: #1f1f24;
-    }
+    .game-item:hover { border-color: var(--border-focus); background: #1f1f24; }
     .game-item.active {
       border-color: var(--accent-emerald);
       background: rgba(16, 185, 129, 0.06);
@@ -254,13 +302,9 @@ DASHBOARD_HTML = """
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
     }
-    .game-opp {
-      font-size: 0.9rem;
-      font-weight: 600;
-      color: var(--text-primary);
-    }
+    .game-opp { font-size: 0.86rem; font-weight: 600; color: var(--text-primary); }
     .game-badge {
       font-family: 'JetBrains Mono', monospace;
       font-size: 0.68rem;
@@ -272,51 +316,53 @@ DASHBOARD_HTML = """
     }
     .game-sub {
       font-family: 'JetBrains Mono', monospace;
-      font-size: 0.74rem;
+      font-size: 0.72rem;
       color: var(--text-muted);
     }
 
-    /* Elo Slider Module */
-    .elo-card {
+    /* Sliders Grid */
+    .sliders-grid {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    @media (max-width: 600px) { .sliders-grid { grid-template-columns: 1fr; } }
+
+    .control-card {
       background: var(--bg-elevated);
       border: 1px solid var(--border-subtle);
       border-radius: 6px;
-      padding: 16px;
-      margin-bottom: 20px;
+      padding: 14px;
     }
-    .elo-header {
+    .control-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
+      margin-bottom: 10px;
     }
-    .elo-label {
-      font-size: 0.85rem;
-      font-weight: 500;
-      color: var(--text-secondary);
-    }
-    .elo-readout {
+    .control-label { font-size: 0.8rem; font-weight: 500; color: var(--text-secondary); }
+    .control-readout {
       font-family: 'JetBrains Mono', monospace;
-      font-size: 1.45rem;
+      font-size: 1.15rem;
       font-weight: 600;
       color: var(--text-primary);
       background: var(--bg-canvas);
       border: 1px solid var(--border-subtle);
-      padding: 3px 12px;
-      border-radius: 6px;
+      padding: 2px 9px;
+      border-radius: 5px;
     }
-    .elo-tier {
+    .tier-sub {
       font-size: 0.72rem;
       color: var(--accent-emerald);
-      margin-left: 8px;
-      font-weight: 500;
+      display: block;
+      margin-top: 2px;
     }
 
-    /* Custom Range Input */
     input[type=range] {
       -webkit-appearance: none;
       width: 100%;
-      height: 6px;
+      height: 5px;
       background: #27272a;
       border-radius: 999px;
       outline: none;
@@ -324,105 +370,135 @@ DASHBOARD_HTML = """
     }
     input[type=range]::-webkit-slider-thumb {
       -webkit-appearance: none;
-      width: 18px;
-      height: 18px;
+      width: 16px;
+      height: 16px;
       border-radius: 50%;
       background: #fafafa;
       border: 2px solid var(--accent-emerald);
-      box-shadow: 0 0 10px rgba(16, 185, 129, 0.45);
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.45);
       cursor: pointer;
-      transition: transform 0.1s ease;
-    }
-    input[type=range]::-webkit-slider-thumb:hover {
-      transform: scale(1.12);
     }
     .scale-ticks {
       display: flex;
       justify-content: space-between;
       font-family: 'JetBrains Mono', monospace;
-      font-size: 0.7rem;
+      font-size: 0.66rem;
       color: var(--text-muted);
-      margin-top: 8px;
+      margin-top: 7px;
     }
 
-    /* Chessboard Wrapper */
-    .board-container {
+    /* Board + Live Eval Bar */
+    .board-stage {
+      display: flex;
+      justify-content: center;
+      align-items: stretch;
+      gap: 14px;
+    }
+    .eval-wrapper {
       display: flex;
       flex-direction: column;
       align-items: center;
+      gap: 6px;
     }
+    .eval-bar {
+      width: 22px;
+      flex: 1;
+      min-height: 360px;
+      background: #1f1f24;
+      border: 1px solid var(--border-focus);
+      border-radius: 5px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+    }
+    .eval-fill {
+      width: 100%;
+      height: 50%;
+      background: #fafafa;
+      transition: height 0.35s ease;
+    }
+    .eval-score {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+
     #board {
       width: 100%;
-      max-width: 410px;
+      max-width: 390px;
       border-radius: 6px;
       overflow: hidden;
       border: 1px solid var(--border-focus);
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
     }
 
-    /* Buttons */
     .btn-row {
       display: flex;
-      gap: 10px;
+      gap: 8px;
       flex-wrap: wrap;
-      margin-top: 18px;
-      width: 100%;
+      margin-top: 16px;
       justify-content: center;
     }
     button {
       font-family: 'Inter', sans-serif;
-      font-size: 0.82rem;
+      font-size: 0.8rem;
       font-weight: 500;
-      padding: 8px 14px;
+      padding: 8px 13px;
       border-radius: 6px;
       cursor: pointer;
       transition: all 0.15s ease;
       border: 1px solid transparent;
     }
-    .btn-primary {
-      background: #fafafa;
-      color: #09090b;
-      font-weight: 600;
+    .btn-primary { background: #fafafa; color: #09090b; font-weight: 600; }
+    .btn-primary:hover { background: #e4e4e7; }
+    .btn-accent {
+      background: var(--accent-emerald-dim);
+      color: var(--accent-emerald);
+      border-color: rgba(16, 185, 129, 0.35);
     }
-    .btn-primary:hover {
-      background: #e4e4e7;
+    .btn-accent.running {
+      background: rgba(245, 158, 11, 0.14);
+      color: var(--accent-amber);
+      border-color: rgba(245, 158, 11, 0.4);
     }
     .btn-secondary {
       background: var(--bg-elevated);
       color: var(--text-primary);
       border-color: var(--border-subtle);
     }
-    .btn-secondary:hover {
-      border-color: var(--border-focus);
-      background: #222227;
-    }
-    .btn-full {
-      width: 100%;
-      margin-top: 6px;
-    }
+    .btn-secondary:hover { border-color: var(--border-focus); background: #222227; }
+    .btn-full { width: 100%; margin-top: 4px; }
 
-    /* Telemetry Footer Bar */
-    .telemetry-box {
-      margin-top: 16px;
-      width: 100%;
+    .pgn-box {
+      margin-top: 14px;
       background: var(--bg-canvas);
       border: 1px solid var(--border-subtle);
       border-radius: 6px;
       padding: 10px 12px;
       font-family: 'JetBrains Mono', monospace;
-      font-size: 0.72rem;
+      font-size: 0.74rem;
+      color: var(--text-primary);
+      max-height: 76px;
+      overflow-y: auto;
+      line-height: 1.55;
+    }
+    .telemetry-box {
+      margin-top: 8px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.7rem;
       color: var(--text-secondary);
       word-break: break-all;
-      line-height: 1.5;
     }
-    .telemetry-label {
-      color: var(--text-muted);
-      user-select: none;
-    }
+    .muted-lbl { color: var(--text-muted); user-select: none; }
   </style>
 </head>
 <body>
-  <!-- Render-style Sticky Top Header -->
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
@@ -439,64 +515,96 @@ DASHBOARD_HTML = """
   </header>
 
   <main class="main">
-    <!-- Left Sidebar: Active Instances / Games -->
+    <!-- Left Sidebar: Demo & Active Sessions -->
     <section class="panel">
       <div class="panel-header">
-        <h2 class="panel-title">Active Sessions</h2>
-        <span class="service-tag" id="gameCount">1</span>
+        <h2 class="panel-title">Sessions & Demos</h2>
+        <span class="service-tag" id="gameCount">3</span>
       </div>
       <div class="panel-body">
         <div id="gameList">Loading sessions...</div>
-        <button class="btn-primary btn-full" onclick="createTestGame()">+ New Instance</button>
+        <button class="btn-primary btn-full" onclick="createTestGame()">+ New Blank Match</button>
       </div>
     </section>
 
-    <!-- Right Workspace: Elo Calibration + Interactive Board -->
+    <!-- Right Workspace: Sliders + Eval Bar + Board + Move Log -->
     <section class="panel">
       <div class="panel-header">
         <h2 class="panel-title" id="selectedTitle">Session Inspector</h2>
-        <span class="service-tag">UCI_LimitStrength</span>
+        <span class="service-tag" id="turnTag">WHITE TO MOVE</span>
       </div>
       <div class="panel-body">
-        <div class="elo-card">
-          <div class="elo-header">
-            <div>
-              <span class="elo-label">Target Engine Rating</span>
-              <span class="elo-tier" id="eloTierLabel">Club Player</span>
+
+        <div class="sliders-grid">
+          <!-- Elo Slider -->
+          <div class="control-card">
+            <div class="control-header">
+              <div>
+                <span class="control-label">Target Engine Elo</span>
+                <span class="tier-sub" id="eloTierLabel">Club Player</span>
+              </div>
+              <div class="control-readout" id="eloVal">{{ elo }}</div>
             </div>
-            <div class="elo-readout" id="eloVal">{{ elo }}</div>
+            <input type="range" id="eloSlider" min="100" max="3190" step="10" value="{{ elo }}"
+                   oninput="previewElo(this.value)"
+                   onchange="updateConfig()" />
+            <div class="scale-ticks">
+              <span>100</span>
+              <span>1320</span>
+              <span>2200</span>
+              <span>3190</span>
+            </div>
           </div>
 
-          <input type="range" id="eloSlider" min="100" max="3190" step="10" value="{{ elo }}"
-                 oninput="previewElo(this.value)"
-                 onchange="updateElo(this.value)" />
-
-          <div class="scale-ticks">
-            <span>100 • Beginner</span>
-            <span>1320 • UCI Min</span>
-            <span>2200 • Master</span>
-            <span>3190 • Max</span>
+          <!-- Blunder Rate Slider -->
+          <div class="control-card">
+            <div class="control-header">
+              <div>
+                <span class="control-label">Blunder Chance</span>
+                <span class="tier-sub" style="color:#a1a1aa;">Random override</span>
+              </div>
+              <div class="control-readout" id="blunderVal">{{ blunder_pct }}%</div>
+            </div>
+            <input type="range" id="blunderSlider" min="0" max="100" step="5" value="{{ blunder_pct }}"
+                   oninput="document.getElementById('blunderVal').innerText = this.value + '%'"
+                   onchange="updateConfig()" />
+            <div class="scale-ticks">
+              <span>0%</span>
+              <span>25%</span>
+              <span>50%</span>
+              <span>100%</span>
+            </div>
           </div>
         </div>
 
-        <div class="board-container">
+        <!-- Visual Board + Stockfish Eval Bar -->
+        <div class="board-stage">
+          <div class="eval-wrapper" title="Stockfish Evaluation (White perspective)">
+            <span class="eval-score" id="evalScore">+0.4</span>
+            <div class="eval-bar">
+              <div class="eval-fill" id="evalFill"></div>
+            </div>
+          </div>
           <div id="board"></div>
+        </div>
 
-          <div class="btn-row">
-            <button class="btn-primary" onclick="forceBotMove()">▶ Step Bot Move</button>
-            <button class="btn-secondary" onclick="board.flip()">⇅ Flip Orientation</button>
-            <button class="btn-secondary" onclick="resetSelectedGame()">↺ Reset FEN</button>
-          </div>
+        <div class="btn-row">
+          <button class="btn-primary" onclick="forceBotMove()">▶ Step Bot Move</button>
+          <button class="btn-accent" id="autoBtn" onclick="toggleAutoPlay()">⚡ Auto-Play Bot vs Bot</button>
+          <button class="btn-secondary" onclick="board.flip()">⇅ Flip</button>
+          <button class="btn-secondary" onclick="resetSelectedGame()">↺ Reset</button>
+        </div>
 
-          <div class="telemetry-box" id="fenText">
-            <span class="telemetry-label">FEN:</span> waiting...
-          </div>
+        <div class="pgn-box" id="pgnBox">
+          <span class="muted-lbl">MOVES:</span> —
+        </div>
+        <div class="telemetry-box" id="fenText">
+          <span class="muted-lbl">FEN:</span> waiting...
         </div>
       </div>
     </section>
   </main>
 
-  <!-- jQuery, chess.js, and chessboard.js -->
   <script src="https://jquery.com"></script>
   <script src="https://cloudflare.com"></script>
   <script src="https://unpkg.com"></script>
@@ -506,6 +614,7 @@ DASHBOARD_HTML = """
     let selectedId = null;
     let board = null;
     let chessGame = new Chess();
+    let autoPlayTimer = null;
 
     board = Chessboard('board', {
       draggable: true,
@@ -541,12 +650,7 @@ DASHBOARD_HTML = """
     }
 
     async function onDrop(source, target) {
-      const move = chessGame.move({
-        from: source,
-        to: target,
-        promotion: 'q'
-      });
-
+      const move = chessGame.move({ from: source, to: target, promotion: 'q' });
       if (move === null) return 'snapback';
 
       if (selectedId) {
@@ -566,13 +670,27 @@ DASHBOARD_HTML = """
       }
     }
 
+    function updateEvalBar(cp, text) {
+      document.getElementById('evalScore').innerText = text || '0.0';
+      // Sigmoid-style clamp between 5% and 95% for smooth bar visuals
+      const clamped = Math.max(-800, Math.min(800, cp || 0));
+      const pct = 50 + (clamped / 800) * 45;
+      document.getElementById('evalFill').style.height = `${pct}%`;
+    }
+
     function syncBoardToGame(g) {
       chessGame.load(g.fen);
       board.position(g.fen, false);
-      document.getElementById('selectedTitle').innerText = `${g.id} • ${g.status}`;
+      document.getElementById('selectedTitle').innerText = `${g.opponent}`;
+      document.getElementById('turnTag').innerText =
+        chessGame.game_over() ? g.status : (chessGame.turn() === 'w' ? 'WHITE TO MOVE' : 'BLACK TO MOVE');
+
+      updateEvalBar(g.eval_cp, g.eval_text);
+
+      const movesStr = (g.history && g.history.length) ? g.history.join(' ') : '—';
+      document.getElementById('pgnBox').innerHTML = `<span class="muted-lbl">MOVES:</span> ${movesStr}`;
       document.getElementById('fenText').innerHTML =
-        `<span class="telemetry-label">LAST:</span> ${g.last_move}<br>` +
-        `<span class="telemetry-label">FEN:</span> ${g.fen}`;
+        `<span class="muted-lbl">LAST:</span> ${g.last_move} &nbsp;|&nbsp; <span class="muted-lbl">FEN:</span> ${g.fen}`;
     }
 
     function renderGameList() {
@@ -581,10 +699,6 @@ DASHBOARD_HTML = """
       const ids = Object.keys(games);
       document.getElementById('gameCount').innerText = ids.length;
 
-      if (!ids.length) {
-        list.innerHTML = '<p style="color:#71717a;font-size:0.85rem;">No active sessions.</p>';
-        return;
-      }
       if (!selectedId || !games[selectedId]) selectedId = ids[0];
 
       ids.forEach(id => {
@@ -598,10 +712,10 @@ DASHBOARD_HTML = """
         };
         div.innerHTML = `
           <div class="game-row-top">
-            <span class="game-opp">vs ${g.opponent}</span>
-            <span class="game-badge">${g.status}</span>
+            <span class="game-opp">${g.opponent}</span>
+            <span class="game-badge">${g.eval_text || '0.0'}</span>
           </div>
-          <div class="game-sub">${g.id} • ${g.last_move}</div>
+          <div class="game-sub">${g.status} • ${g.last_move}</div>
         `;
         list.appendChild(div);
       });
@@ -613,6 +727,9 @@ DASHBOARD_HTML = """
       games = data.games;
       previewElo(data.target_elo);
       document.getElementById('eloSlider').value = data.target_elo;
+      const bPct = Math.round(data.blunder_rate * 100);
+      document.getElementById('blunderSlider').value = bPct;
+      document.getElementById('blunderVal').innerText = bPct + '%';
 
       if (!selectedId && Object.keys(games).length > 0) {
         selectedId = Object.keys(games)[0];
@@ -623,23 +740,25 @@ DASHBOARD_HTML = """
       }
     }
 
-    async function updateElo(val) {
+    async function updateConfig() {
+      const elo = Number(document.getElementById('eloSlider').value);
+      const blunder = Number(document.getElementById('blunderSlider').value) / 100.0;
       const badge = document.getElementById('statusBadge');
-      badge.innerText = 'Syncing Elo...';
-      await fetch('/api/elo', {
+      badge.innerText = 'Syncing Config...';
+      await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ elo: Number(val) })
+        body: JSON.stringify({ elo: elo, blunder_rate: blunder })
       });
-      badge.innerText = `Elo: ${val}`;
+      badge.innerText = `Elo ${elo} • ${Math.round(blunder * 100)}% Blunder`;
     }
 
     async function createTestGame() {
-      const id = 'session-' + Math.floor(Math.random() * 9000 + 1000);
+      const id = 'match-' + Math.floor(Math.random() * 9000 + 1000);
       await fetch('/api/games', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: id, opponent: 'You (Human)' })
+        body: JSON.stringify({ id: id, opponent: `Custom Match #${id.split('-')[1]}` })
       });
       selectedId = id;
       await loadGames();
@@ -654,12 +773,31 @@ DASHBOARD_HTML = """
         games[selectedId] = data.game;
         syncBoardToGame(data.game);
         renderGameList();
+        if (chessGame.game_over() && autoPlayTimer) {
+          toggleAutoPlay();
+        }
       }
       document.getElementById('statusBadge').innerText = 'Engine Ready';
     }
 
+    function toggleAutoPlay() {
+      const btn = document.getElementById('autoBtn');
+      if (autoPlayTimer) {
+        clearInterval(autoPlayTimer);
+        autoPlayTimer = null;
+        btn.classList.remove('running');
+        btn.innerText = '⚡ Auto-Play Bot vs Bot';
+      } else {
+        btn.classList.add('running');
+        btn.innerText = '⏹ Stop Auto-Play';
+        forceBotMove();
+        autoPlayTimer = setInterval(forceBotMove, 1100);
+      }
+    }
+
     async function resetSelectedGame() {
       if (!selectedId) return;
+      if (autoPlayTimer) toggleAutoPlay();
       const res = await fetch(`/api/games/${selectedId}/reset`, { method: 'POST' });
       const data = await res.json();
       if (data.game) {
@@ -678,27 +816,44 @@ DASHBOARD_HTML = """
 @app.route("/")
 @app.route("/health")
 def health_check():
-    return jsonify({"status": "ok", "bot": "ThatOneBotAccount", "elo": bot_config["target_elo"]}), 200
+    return jsonify({
+        "status": "ok",
+        "bot": "ThatOneBotAccount",
+        "elo": bot_config["target_elo"],
+        "blunder_rate": bot_config["blunder_rate"],
+    }), 200
 
 @app.route("/dash")
 def dashboard():
-    return render_template_string(DASHBOARD_HTML, elo=bot_config["target_elo"])
+    return render_template_string(
+        DASHBOARD_HTML,
+        elo=bot_config["target_elo"],
+        blunder_pct=int(bot_config["blunder_rate"] * 100),
+    )
 
 @app.route("/api/games", methods=["GET"])
 def list_games():
-    return jsonify({"games": active_games, "target_elo": bot_config["target_elo"]})
+    return jsonify({
+        "games": active_games,
+        "target_elo": bot_config["target_elo"],
+        "blunder_rate": bot_config["blunder_rate"],
+    })
 
 @app.route("/api/games", methods=["POST"])
 def add_game():
     data = request.get_json(silent=True) or {}
     gid = data.get("id", f"session-{len(active_games) + 1}")
+    start_fen = data.get("fen", chess.STARTING_FEN)
     active_games[gid] = {
         "id": gid,
         "opponent": data.get("opponent", "Challenger"),
-        "bot_color": data.get("bot_color", "black"),
-        "fen": data.get("fen", chess.STARTING_FEN),
+        "fen": start_fen,
+        "initial_fen": start_fen,
         "status": "LIVE",
         "last_move": "None",
+        "history": [],
+        "eval_cp": 20,
+        "eval_text": "+0.2",
     }
     return jsonify({"ok": True, "game": active_games[gid]}), 201
 
@@ -719,21 +874,12 @@ def human_move_and_reply(game_id):
     except ValueError:
         return jsonify({"error": "Invalid UCI"}), 400
 
-    board.push(human_move)
-    game["fen"] = board.fen()
+    apply_move_and_record(game, human_move, "human")
 
-    if board.is_game_over():
-        game["status"] = f"DONE ({board.result()})"
-        return jsonify({"ok": True, "game": game})
-
-    bot_move, decision = choose_move(board)
-    san = board.san(bot_move)
-    board.push(bot_move)
-
-    game["fen"] = board.fen()
-    game["last_move"] = f"{san} ({decision})"
-    if board.is_game_over():
-        game["status"] = f"DONE ({board.result()})"
+    board = chess.Board(game["fen"])
+    if not board.is_game_over():
+        bot_move, decision = choose_move(board)
+        apply_move_and_record(game, bot_move, decision)
 
     return jsonify({"ok": True, "game": game})
 
@@ -749,14 +895,7 @@ def trigger_game_move(game_id):
         return jsonify({"ok": True, "game": game})
 
     move, decision = choose_move(board)
-    san = board.san(move)
-    board.push(move)
-
-    game["fen"] = board.fen()
-    game["last_move"] = f"{san} ({decision})"
-    if board.is_game_over():
-        game["status"] = f"DONE ({board.result()})"
-
+    apply_move_and_record(game, move, decision)
     return jsonify({"ok": True, "game": game})
 
 @app.route("/api/games/<game_id>/reset", methods=["POST"])
@@ -764,18 +903,31 @@ def reset_game(game_id):
     game = active_games.get(game_id)
     if not game:
         return jsonify({"error": "Game not found"}), 404
-    game["fen"] = chess.STARTING_FEN
-    game["status"] = "LIVE"
-    game["last_move"] = "None"
-    return jsonify({"ok": True, "game": game})
 
-@app.route("/api/elo", methods=["POST"])
-def update_elo():
+    if game_id in SAMPLE_GAMES:
+        template = SAMPLE_GAMES[game_id]
+        active_games[game_id] = dict(template, history=list(template["history"]))
+    else:
+        game["fen"] = game.get("initial_fen", chess.STARTING_FEN)
+        game["status"] = "LIVE"
+        game["last_move"] = "None"
+        game["history"] = []
+        game["eval_cp"] = 20
+        game["eval_text"] = "+0.2"
+    return jsonify({"ok": True, "game": active_games[game_id]})
+
+@app.route("/api/config", methods=["POST"])
+def update_config():
     data = request.get_json(silent=True) or {}
-    if "elo" not in data:
-        return jsonify({"error": "Missing 'elo' field"}), 400
-    new_elo = set_engine_elo(data["elo"])
-    return jsonify({"ok": True, "target_elo": new_elo})
+    if "elo" in data:
+        set_engine_elo(data["elo"])
+    if "blunder_rate" in data:
+        bot_config["blunder_rate"] = max(0.0, min(1.0, float(data["blunder_rate"])))
+    return jsonify({
+        "ok": True,
+        "target_elo": bot_config["target_elo"],
+        "blunder_rate": bot_config["blunder_rate"],
+    })
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
