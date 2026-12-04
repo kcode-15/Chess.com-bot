@@ -1,11 +1,14 @@
 import os
 import random
 import threading
+from functools import wraps
 import chess
 import chess.engine
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", "thatonebot-secret-session-key-change-me")
+DASH_PIN = os.environ.get("DASH_PIN", "1234")
 
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "/usr/games/stockfish")
 engine_lock = threading.Lock()
@@ -63,6 +66,16 @@ engine.configure({
     "UCI_Elo": 1500,
 })
 
+def require_pin(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not session.get("authenticated"):
+            if request.path.startswith("/api/"):
+                return jsonify({"error": "Unauthorized"}), 401
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
 def set_engine_elo(elo: int) -> int:
     clamped = max(100, min(3190, int(elo)))
     bot_config["target_elo"] = clamped
@@ -75,7 +88,6 @@ def set_engine_elo(elo: int) -> int:
     return clamped
 
 def evaluate_position(board: chess.Board) -> tuple[int, str]:
-    """Returns (white_centric_cp, formatted_label) using a fast Stockfish check."""
     if board.is_checkmate():
         winner = "0-1" if board.turn == chess.WHITE else "1-0"
         return (-10000 if board.turn == chess.WHITE else 10000), f"Mate ({winner})"
@@ -139,6 +151,118 @@ def apply_move_and_record(game: dict, move: chess.Move, tag: str):
 
     if board.is_game_over():
         game["status"] = f"DONE ({board.result()})"
+
+LOGIN_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ThatOneBotAccount • Authenticate</title>
+  <link rel="preconnect" href="https://googleapis.com">
+  <link rel="preconnect" href="https://gstatic.com" crossorigin>
+  <link href="https://googleapis.com" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #09090b;
+      background-image: radial-gradient(#1f1f24 1px, transparent 1px);
+      background-size: 24px 24px;
+      color: #fafafa;
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 380px;
+      background: #111114;
+      border: 1px solid #242429;
+      border-radius: 10px;
+      padding: 28px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.65);
+    }
+    .logo-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .logo-box {
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #fafafa 0%, #71717a 100%);
+      color: #09090b;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+    }
+    h1 { font-size: 1.15rem; margin: 0 0 6px 0; font-weight: 600; }
+    p { font-size: 0.84rem; color: #a1a1aa; margin: 0 0 20px 0; line-height: 1.45; }
+    input[type="password"] {
+      width: 100%;
+      background: #09090b;
+      border: 1px solid #2e2e34;
+      border-radius: 6px;
+      padding: 11px 14px;
+      color: #fafafa;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 1.1rem;
+      letter-spacing: 0.25em;
+      text-align: center;
+      outline: none;
+      margin-bottom: 14px;
+    }
+    input[type="password"]:focus {
+      border-color: #10b981;
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
+    }
+    button {
+      width: 100%;
+      background: #fafafa;
+      color: #09090b;
+      border: none;
+      border-radius: 6px;
+      padding: 10px 16px;
+      font-family: 'Inter', sans-serif;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #e4e4e7; }
+    .err {
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      color: #f87171;
+      font-size: 0.8rem;
+      padding: 8px 12px;
+      border-radius: 6px;
+      margin-bottom: 14px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <form class="auth-card" method="POST" action="/login">
+    <div class="logo-row">
+      <div class="logo-box">♞</div>
+      <span style="font-weight:600;font-size:0.9rem;">ThatOneBotAccount</span>
+    </div>
+    <h1>Control Plane Locked</h1>
+    <p>Enter your <code style="color:#10b981;">DASH_PIN</code> to access the Stockfish worker dashboard.</p>
+    {% if error %}
+      <div class="err">{{ error }}</div>
+    {% endif %}
+    <input type="password" name="pin" placeholder="••••" autofocus required />
+    <button type="submit">Unlock Dashboard →</button>
+  </form>
+</body>
+</html>
+"""
 
 DASHBOARD_HTML = """
 <!DOCTYPE html>
@@ -228,6 +352,11 @@ DASHBOARD_HTML = """
       border-radius: 5px;
     }
 
+    .right-nav {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
     .status-pill {
       display: inline-flex;
       align-items: center;
@@ -248,6 +377,16 @@ DASHBOARD_HTML = """
       background: var(--accent-emerald);
       box-shadow: 0 0 8px var(--accent-emerald);
     }
+    .logout-link {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      text-decoration: none;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+    }
+    .logout-link:hover { color: var(--text-primary); border-color: var(--border-focus); }
 
     .main {
       max-width: 1120px;
@@ -320,7 +459,6 @@ DASHBOARD_HTML = """
       color: var(--text-muted);
     }
 
-    /* Sliders Grid */
     .sliders-grid {
       display: grid;
       grid-template-columns: 1.4fr 1fr;
@@ -387,7 +525,6 @@ DASHBOARD_HTML = """
       margin-top: 7px;
     }
 
-    /* Board + Live Eval Bar */
     .board-stage {
       display: flex;
       justify-content: center;
@@ -507,15 +644,17 @@ DASHBOARD_HTML = """
         <span class="slash">/</span>
         <span class="service-tag">stockfish-worker</span>
       </div>
-      <div class="status-pill">
-        <span class="pulse-dot"></span>
-        <span id="statusBadge">Engine Ready</span>
+      <div class="right-nav">
+        <div class="status-pill">
+          <span class="pulse-dot"></span>
+          <span id="statusBadge">Engine Ready</span>
+        </div>
+        <a href="/logout" class="logout-link">Lock</a>
       </div>
     </div>
   </header>
 
   <main class="main">
-    <!-- Left Sidebar: Demo & Active Sessions -->
     <section class="panel">
       <div class="panel-header">
         <h2 class="panel-title">Sessions & Demos</h2>
@@ -527,7 +666,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- Right Workspace: Sliders + Eval Bar + Board + Move Log -->
     <section class="panel">
       <div class="panel-header">
         <h2 class="panel-title" id="selectedTitle">Session Inspector</h2>
@@ -536,7 +674,6 @@ DASHBOARD_HTML = """
       <div class="panel-body">
 
         <div class="sliders-grid">
-          <!-- Elo Slider -->
           <div class="control-card">
             <div class="control-header">
               <div>
@@ -556,7 +693,6 @@ DASHBOARD_HTML = """
             </div>
           </div>
 
-          <!-- Blunder Rate Slider -->
           <div class="control-card">
             <div class="control-header">
               <div>
@@ -577,7 +713,6 @@ DASHBOARD_HTML = """
           </div>
         </div>
 
-        <!-- Visual Board + Stockfish Eval Bar -->
         <div class="board-stage">
           <div class="eval-wrapper" title="Stockfish Evaluation (White perspective)">
             <span class="eval-score" id="evalScore">+0.4</span>
@@ -672,7 +807,6 @@ DASHBOARD_HTML = """
 
     function updateEvalBar(cp, text) {
       document.getElementById('evalScore').innerText = text || '0.0';
-      // Sigmoid-style clamp between 5% and 95% for smooth bar visuals
       const clamped = Math.max(-800, Math.min(800, cp || 0));
       const pct = 50 + (clamped / 800) * 45;
       document.getElementById('evalFill').style.height = `${pct}%`;
@@ -823,7 +957,23 @@ def health_check():
         "blunder_rate": bot_config["blunder_rate"],
     }), 200
 
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = None
+    if request.method == "POST":
+        if request.form.get("pin", "") == DASH_PIN:
+            session["authenticated"] = True
+            return redirect(url_for("dashboard"))
+        error = "Invalid PIN. Try again."
+    return render_template_string(LOGIN_HTML, error=error)
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
 @app.route("/dash")
+@require_pin
 def dashboard():
     return render_template_string(
         DASHBOARD_HTML,
@@ -832,6 +982,7 @@ def dashboard():
     )
 
 @app.route("/api/games", methods=["GET"])
+@require_pin
 def list_games():
     return jsonify({
         "games": active_games,
@@ -840,6 +991,7 @@ def list_games():
     })
 
 @app.route("/api/games", methods=["POST"])
+@require_pin
 def add_game():
     data = request.get_json(silent=True) or {}
     gid = data.get("id", f"session-{len(active_games) + 1}")
@@ -858,6 +1010,7 @@ def add_game():
     return jsonify({"ok": True, "game": active_games[gid]}), 201
 
 @app.route("/api/games/<game_id>/human_move", methods=["POST"])
+@require_pin
 def human_move_and_reply(game_id):
     game = active_games.get(game_id)
     if not game:
@@ -884,6 +1037,7 @@ def human_move_and_reply(game_id):
     return jsonify({"ok": True, "game": game})
 
 @app.route("/api/games/<game_id>/move", methods=["POST"])
+@require_pin
 def trigger_game_move(game_id):
     game = active_games.get(game_id)
     if not game:
@@ -899,6 +1053,7 @@ def trigger_game_move(game_id):
     return jsonify({"ok": True, "game": game})
 
 @app.route("/api/games/<game_id>/reset", methods=["POST"])
+@require_pin
 def reset_game(game_id):
     game = active_games.get(game_id)
     if not game:
@@ -917,6 +1072,7 @@ def reset_game(game_id):
     return jsonify({"ok": True, "game": active_games[game_id]})
 
 @app.route("/api/config", methods=["POST"])
+@require_pin
 def update_config():
     data = request.get_json(silent=True) or {}
     if "elo" in data:
@@ -932,3 +1088,4 @@ def update_config():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
+
