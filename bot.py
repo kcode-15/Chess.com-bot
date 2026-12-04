@@ -575,7 +575,7 @@ DASHBOARD_HTML = """
       loadCSS(buildAssetUrl(SERVER, '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css'));
 
       await loadScript(buildAssetUrl(SERVER, 'jquery@3.7.1/dist/jquery.min.js'));
-      await loadScript(buildAssetUrl(SERVER, 'chess.js@0.10.3/chess.min.js'));
+      await loadScript(buildAssetUrl(SERVER, 'chess.js@0.10.3/chess.js'));
       await loadScript(buildAssetUrl(SERVER, '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js'));
 
       const pieceUrl = buildAssetUrl(PIECE_SERVER, 'img/chesspieces/wikipedia/{piece}.png');
