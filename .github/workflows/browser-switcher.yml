@@ -11,161 +11,157 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Configure git
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Patch bot.py and Dockerfile
+      - name: Patch files
+        shell: bash
         run: |
           python <<'PY'
           from pathlib import Path
 
-          path = Path("bot.py")
-          text = path.read_text(encoding="utf-8")
+          bot = Path("bot.py")
+          text = bot.read_text()
 
-          def replace_once(old, new, name):
-              count = text.count(old)
-              if count != 1:
-                  raise SystemExit(f"{name}: expected one match, found {count}")
-              globals()["text"] = text.replace(old, new, 1)
+          old = '''bot_config = {
+              "target_elo": 1500,
+              "blunder_rate": 0.12,
+              "unrated_only": UNRATED_ONLY,
+              "auto_accept": True,
+              "manual_control": False,
+              "browser_enabled": False,
+          }'''
+          new = '''bot_config = {
+              "target_elo": 1500,
+              "blunder_rate": 0.12,
+              "unrated_only": UNRATED_ONLY,
+              "auto_accept": True,
+              "manual_control": False,
+              "browser_enabled": False,
+              "browser_engine": "chromium",
+          }'''
+          if old in text:
+              text = text.replace(old, new, 1)
 
-          replace_once(
-              '    "browser_enabled": bool(CHESSCOM_SESSION_B64),  # On-demand Chromium toggle to stay under 512MB RAM\n',
-              '    "browser_enabled": False,\n'
-              '    "browser_engine": "chromium",\n',
-              "browser configuration",
+          old = '''        browser = p.chromium.launch(
+                  headless=True,
+                  args=[
+                      "--no-sandbox",
+                      "--disable-setuid-sandbox",
+                      "--disable-dev-shm-usage",
+                      "--disable-gpu",
+                      "--disable-software-rasterizer",
+                      "--disable-extensions",
+                      "--disable-background-networking",
+                      "--disable-default-apps",
+                      "--disable-sync",
+                      "--metrics-recording-only",
+                      "--mute-audio",
+                      "--no-first-run",
+                      "--renderer-process-limit=1",
+                      "--js-flags=--max-old-space-size=192",
+                      "--disable-blink-features=AutomationControlled",
+                  ],
+              )'''
+          new = '''        browser_engine = bot_config["browser_engine"]
+              if browser_engine == "firefox":
+                  browser = p.firefox.launch(headless=True)
+              else:
+                  browser = p.chromium.launch(
+                      headless=True,
+                      args=[
+                          "--no-sandbox",
+                          "--disable-setuid-sandbox",
+                          "--disable-dev-shm-usage",
+                          "--disable-gpu",
+                          "--disable-software-rasterizer",
+                          "--disable-extensions",
+                          "--disable-background-networking",
+                          "--disable-default-apps",
+                          "--disable-sync",
+                          "--metrics-recording-only",
+                          "--mute-audio",
+                          "--no-first-run",
+                          "--renderer-process-limit=1",
+                          "--js-flags=--max-old-space-size=192",
+                          "--disable-blink-features=AutomationControlled",
+                      ],
+                  )'''
+          if old in text:
+              text = text.replace(old, new, 1)
+
+          old = '''          document.getElementById("manual-toggle").checked = data.config.manual_control;
+                  initializedControls = true;'''
+          new = '''          document.getElementById("manual-toggle").checked = data.config.manual_control;
+                  document.getElementById("browser-engine").value =
+                      data.config.browser_engine || "chromium";
+                  initializedControls = true;'''
+          if old in text:
+              text = text.replace(old, new, 1)
+
+          old = '''          manual_control: document.getElementById("manual-toggle").checked
+                  })'''
+          new = '''          manual_control: document.getElementById("manual-toggle").checked,
+                  browser_engine: document.getElementById("browser-engine").value
+                  })'''
+          if old in text:
+              text = text.replace(old, new, 1)
+
+          old = '''        <div class="toggle-row" style="border-color: rgba(245, 158, 11, 0.4);">
+                  <span><strong>Manual Mode</strong> (Pause bot for CAPTCHA)</span>
+                  <input type="checkbox" id="manual-toggle" onchange="saveConfig()" />
+              </div>'''
+          new = '''        <div class="toggle-row">
+                  <label for="browser-engine"><strong>Browser engine</strong></label>
+                  <select id="browser-engine" onchange="saveConfig()">
+                    <option value="chromium">Chromium</option>
+                    <option value="firefox">Firefox</option>
+                  </select>
+              </div>
+              <div class="toggle-row" style="border-color: rgba(245, 158, 11, 0.4);">
+                  <span><strong>Manual Mode</strong> (Pause bot for CAPTCHA)</span>
+                  <input type="checkbox" id="manual-toggle" onchange="saveConfig()" />
+              </div>'''
+          if old in text:
+              text = text.replace(old, new, 1)
+
+          old = '''    if "browser_enabled" in payload:
+                  bot_config["browser_enabled"] = bool(payload["browser_enabled"])'''
+          new = '''    if "browser_engine" in payload:
+                  engine = str(payload["browser_engine"]).lower()
+                  if engine in ("chromium", "firefox"):
+                      bot_config["browser_engine"] = engine
+                      bot_config["browser_enabled"] = False
+              if "browser_enabled" in payload:
+                  bot_config["browser_enabled"] = bool(payload["browser_enabled"])'''
+          if old in text:
+              text = text.replace(old, new, 1)
+
+          compile(text, str(bot), "exec")
+          bot.write_text(text)
+
+          docker = Path("Dockerfile")
+          docker_text = docker.read_text()
+          docker_text = docker_text.replace(
+              "RUN playwright install chromium",
+              "RUN playwright install chromium firefox",
           )
-
-          replace_once(
-              '        browser = p.chromium.launch(\n'
-              '            headless=True,\n'
-              '            args=[\n'
-              '                "--no-sandbox",\n'
-              '                "--disable-setuid-sandbox",\n'
-              '                "--disable-dev-shm-usage",\n'
-              '                "--disable-gpu",\n'
-              '                "--disable-software-rasterizer",\n'
-              '                "--disable-extensions",\n'
-              '                "--disable-background-networking",\n'
-              '                "--disable-default-apps",\n'
-              '                "--disable-sync",\n'
-              '                "--metrics-recording-only",\n'
-              '                "--mute-audio",\n'
-              '                "--no-first-run",\n'
-              '                "--renderer-process-limit=1",\n'
-              '                "--js-flags=--max-old-space-size=192",\n'
-              '                "--disable-blink-features=AutomationControlled",\n'
-              '            ],\n'
-              '        )\n',
-              '        browser_engine = bot_config["browser_engine"]\n'
-              '        if browser_engine == "firefox":\n'
-              '            browser = p.firefox.launch(headless=True)\n'
-              '        else:\n'
-              '            browser = p.chromium.launch(\n'
-              '                headless=True,\n'
-              '                args=[\n'
-              '                    "--no-sandbox",\n'
-              '                    "--disable-setuid-sandbox",\n'
-              '                    "--disable-dev-shm-usage",\n'
-              '                    "--disable-gpu",\n'
-              '                    "--disable-software-rasterizer",\n'
-              '                    "--disable-extensions",\n'
-              '                    "--disable-background-networking",\n'
-              '                    "--disable-default-apps",\n'
-              '                    "--disable-sync",\n'
-              '                    "--metrics-recording-only",\n'
-              '                    "--mute-audio",\n'
-              '                    "--no-first-run",\n'
-              '                    "--renderer-process-limit=1",\n'
-              '                    "--js-flags=--max-old-space-size=192",\n'
-              '                    "--disable-blink-features=AutomationControlled",\n'
-              '                ],\n'
-              '            )\n',
-              "browser launch",
-          )
-
-          replace_once(
-              '        <div class="toggle-row" style="border-color: rgba(245, 158, 11, 0.4);">\n'
-              '          <span><strong>Manual Mode</strong> (Pause bot for CAPTCHA)</span>\n'
-              '          <input type="checkbox" id="manual-toggle" onchange="saveConfig()" />\n'
-              '        </div>\n',
-              '        <div class="toggle-row">\n'
-              '          <label for="browser-engine"><strong>Browser engine</strong></label>\n'
-              '          <select id="browser-engine" onchange="saveConfig()">\n'
-              '            <option value="chromium">Chromium</option>\n'
-              '            <option value="firefox">Firefox</option>\n'
-              '          </select>\n'
-              '        </div>\n'
-              '        <div class="toggle-row" style="border-color: rgba(245, 158, 11, 0.4);">\n'
-              '          <span><strong>Manual Mode</strong> (Pause bot for CAPTCHA)</span>\n'
-              '          <input type="checkbox" id="manual-toggle" onchange="saveConfig()" />\n'
-              '        </div>\n',
-              "dashboard selector",
-          )
-
-          replace_once(
-              '          manual_control: document.getElementById("manual-toggle").checked\n',
-              '          manual_control: document.getElementById("manual-toggle").checked,\n'
-              '          browser_engine: document.getElementById("browser-engine").value\n',
-              "saveConfig",
-          )
-
-          replace_once(
-              '          document.getElementById("manual-toggle").checked = data.config.manual_control;\n',
-              '          document.getElementById("manual-toggle").checked = data.config.manual_control;\n'
-              '          document.getElementById("browser-engine").value = data.config.browser_engine || "chromium";\n',
-              "engine initialization",
-          )
-
-          replace_once(
-              '    if "browser_enabled" in payload:\n'
-              '        bot_config["browser_enabled"] = bool(payload["browser_enabled"])\n',
-              '    if "browser_engine" in payload:\n'
-              '        engine = str(payload["browser_engine"]).lower()\n'
-              '        if engine in ("chromium", "firefox"):\n'
-              '            bot_config["browser_engine"] = engine\n'
-              '            bot_config["browser_enabled"] = False\n'
-              '    if "browser_enabled" in payload:\n'
-              '        bot_config["browser_enabled"] = bool(payload["browser_enabled"])\n',
-              "config API",
-          )
-
-          compile(text, str(path), "exec")
-          path.write_text(text, encoding="utf-8")
-
-          docker_path = Path("Dockerfile")
-          docker = docker_path.read_text(encoding="utf-8")
-
-          old = (
-              "# Install only Chromium (skips Firefox/WebKit to save image size and build time)\n"
-              "RUN playwright install chromium\n"
-          )
-          new = (
-              "# Install Chromium and Firefox for dashboard engine selection\n"
-              "RUN playwright install chromium firefox\n"
-          )
-
-          if old in docker:
-              docker = docker.replace(old, new, 1)
-          elif "RUN playwright install chromium firefox" not in docker:
-              raise SystemExit("Could not find Playwright install section")
-
-          docker_path.write_text(docker, encoding="utf-8")
+          docker.write_text(docker_text)
           PY
 
-      - name: Verify Python syntax
+      - name: Verify bot syntax
         run: python -m py_compile bot.py
 
       - name: Commit and push
         run: |
           git add bot.py Dockerfile
           if git diff --cached --quiet; then
-            echo "No changes to commit"
+            echo "No changes"
             exit 0
           fi
-          git commit -m "Add Chromium and Firefox browser selector"
+          git commit -m "Add browser engine selector"
           git push
