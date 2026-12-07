@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import queue
 import random
@@ -192,14 +193,27 @@ def apply_move_and_record(game: dict, move: chess.Move, tag: str):
 
 # --- LOW-MEMORY INTERACTIVE PLAYWRIGHT BROWSER WORKER ---
 
-def load_session_file() -> str | None:
-    """Decodes CHESSCOM_SESSION_B64 environment variable into a Playwright storage_state file."""
+def load_session_data():
+    """Decodes CHESSCOM_SESSION_B64 into cookies or Playwright storage state."""
     if not CHESSCOM_SESSION_B64:
         return None
-    path = "/tmp/chesscom_state.json"
-    with open(path, "wb") as f:
-        f.write(base64.b64decode(CHESSCOM_SESSION_B64))
-    return path
+
+    try:
+        decoded = base64.b64decode(CHESSCOM_SESSION_B64).decode("utf-8")
+        data = json.loads(decoded)
+    except Exception:
+        return None
+
+    # Accept a raw cookies array or a full Playwright storage-state object.
+    if isinstance(data, list) and all(isinstance(cookie, dict) for cookie in data):
+        return data
+    if (
+        isinstance(data, dict)
+        and isinstance(data.get("cookies"), list)
+        and isinstance(data.get("origins", []), list)
+    ): 
+        return data
+    return None
 
 
 def parse_dom_board(page) -> tuple[chess.Board | None, chess.Color]:
@@ -331,9 +345,10 @@ def process_manual_commands(page, context) -> bool:
 
 def run_browser_session():
     """Runs a single low-memory Chromium session while bot_config['browser_enabled'] is True."""
-    state_path = load_session_file()
+    session_data = load_session_data()
     worker_status["state"] = "BOOTING"
     worker_status["detail"] = "Launching low-RAM Chromium instance..."
+    session_loaded = False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -362,10 +377,20 @@ def run_browser_session():
                 "device_scale_factor": 1,
                 "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             }
-            if state_path:
-                ctx_kwargs["storage_state"] = state_path
+            if isinstance(session_data, dict):
+                ctx_kwargs["storage_state"] = session_data
 
             context = browser.new_context(**ctx_kwargs)
+            if isinstance(session_data, dict):
+                session_loaded = True
+            elif isinstance(session_data, list) and session_data:
+                try:
+                    context.add_cookies(session_data)
+                    session_loaded = True
+                    worker_status["detail"] = "Chess.com cookies loaded"
+                except Exception as exc:
+                    worker_status["detail"] = f"Cookie load failed: {str(exc)[:70]}"
+
             page = context.new_page()
 
             # Block heavy media/fonts to prevent Render 512MB OOM crashes
@@ -376,7 +401,11 @@ def run_browser_session():
                 else route.continue_(),
             )
 
-            start_url = "https://www.chess.com/play/online" if state_path else "https://www.chess.com/login"
+            start_url = (
+                "https://www.chess.com/play/online"
+                if session_loaded
+                else "https://www.chess.com/login"
+            )
             page.goto(start_url, wait_until="domcontentloaded", timeout=25000)
             worker_status["state"] = "ONLINE"
             worker_status["detail"] = "Browser ready (Click preview below to interact)"
