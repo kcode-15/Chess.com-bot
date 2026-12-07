@@ -1,55 +1,66 @@
+import base64
 import os
+import queue
 import random
 import threading
+import time
 from functools import wraps
+
 import chess
 import chess.engine
-from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
+from flask import Flask, Response, jsonify, redirect, render_template_string, request, session, url_for
+from playwright.sync_api import sync_playwright
 
+# Initialize Flask application and security/environment configuration
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "thatonebot-secret-session-key-change-me")
 DASH_PIN = os.environ.get("DASH_PIN", "1234")
-
 STOCKFISH_PATH = os.environ.get("STOCKFISH_PATH", "/usr/games/stockfish")
-engine_lock = threading.Lock()
+CHESSCOM_SESSION_B64 = os.environ.get("CHESSCOM_SESSION_B64", "")
+UNRATED_ONLY = os.environ.get("UNRATED_ONLY", "true").lower() == "true"
 
-# Global bot configuration (adjustable live from /dash)
+# Thread-safe synchronization locks and command queues
+engine_lock = threading.Lock()
+browser_cmd_queue: queue.Queue = queue.Queue()
+latest_screenshot = {"bytes": b"", "ts": 0.0, "url": "about:blank"}
+screenshot_lock = threading.Lock()
+
+# Live runtime configuration (editable from /dash)
 bot_config = {
     "target_elo": 1500,
-    "blunder_rate": 0.10,
+    "blunder_rate": 0.12,
+    "unrated_only": UNRATED_ONLY,
+    "auto_accept": True,
+    "manual_control": False,  # When True, pauses automated moves so you can solve CAPTCHAs cleanly
 }
 
-# Pre-loaded sample demo games
+# Telemetry status shared between Playwright worker and /dash UI
+worker_status = {
+    "state": "STARTING",
+    "detail": "Booting Chromium browser...",
+    "current_game_id": None,
+    "games_played": 0,
+    "exported_session_b64": "",
+}
+
+# Pre-loaded sample positions for testing Elo and blunder behavior in /dash
 SAMPLE_GAMES = {
     "demo-sicilian": {
         "id": "demo-sicilian",
         "opponent": "Demo • Sicilian Najdorf",
         "fen": "rnbqkb1r/1p2pppp/p2p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R w KQkq - 0 6",
-        "initial_fen": "rnbqkb1r/1p2pppp/p2p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R w KQkq - 0 6",
-        "status": "LIVE",
+        "status": "SANDBOX",
         "last_move": "5...a6 (Book)",
         "history": ["1. e4", "c5", "2. Nf3", "d6", "3. d4", "cxd4", "4. Nxd4", "Nf6", "5. Nc3", "a6"],
         "eval_cp": 35,
         "eval_text": "+0.4",
     },
-    "demo-lucena": {
-        "id": "demo-lucena",
-        "opponent": "Demo • Rook Endgame",
-        "fen": "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
-        "initial_fen": "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
-        "status": "LIVE",
-        "last_move": "Setup (Lucena)",
-        "history": [],
-        "eval_cp": 650,
-        "eval_text": "+6.5",
-    },
     "demo-standard": {
         "id": "demo-standard",
-        "opponent": "You (Standard Match)",
+        "opponent": "Sandbox • Test Board",
         "fen": chess.STARTING_FEN,
-        "initial_fen": chess.STARTING_FEN,
-        "status": "LIVE",
-        "last_move": "None",
+        "status": "SANDBOX",
+        "last_move": "Ready",
         "history": [],
         "eval_cp": 20,
         "eval_text": "+0.2",
@@ -58,6 +69,7 @@ SAMPLE_GAMES = {
 
 active_games = {k: dict(v, history=list(v["history"])) for k, v in SAMPLE_GAMES.items()}
 
+# Boot Stockfish UCI chess engine
 engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
 engine.configure({
     "Hash": 32,
@@ -66,7 +78,9 @@ engine.configure({
     "UCI_Elo": 1500,
 })
 
+
 def require_pin(fn):
+    """Decorator enforcing PIN authentication on dashboard and API routes."""
     @wraps(fn)
     def wrapper(*args, **kwargs):
         if not session.get("authenticated"):
@@ -76,7 +90,9 @@ def require_pin(fn):
         return fn(*args, **kwargs)
     return wrapper
 
+
 def set_engine_elo(elo: int) -> int:
+    """Updates target Elo and configures Stockfish's UCI_Elo limit."""
     clamped = max(100, min(3190, int(elo)))
     bot_config["target_elo"] = clamped
     native_elo = max(1320, clamped)
@@ -87,7 +103,9 @@ def set_engine_elo(elo: int) -> int:
         })
     return clamped
 
+
 def evaluate_position(board: chess.Board) -> tuple[int, str]:
+    """Returns centipawn evaluation and formatted score text from White's perspective."""
     if board.is_checkmate():
         winner = "0-1" if board.turn == chess.WHITE else "1-0"
         return (-10000 if board.turn == chess.WHITE else 10000), f"Mate ({winner})"
@@ -104,36 +122,52 @@ def evaluate_position(board: chess.Board) -> tuple[int, str]:
     cp = score.score(mate_score=9500) or 0
     return cp, f"{cp / 100:+.1f}"
 
+
 def choose_move(board: chess.Board) -> tuple[chess.Move, str]:
+    """Selects a move at target Elo with occasional human-like blunders."""
     legal_moves = list(board.legal_moves)
     if len(legal_moves) == 1:
         return legal_moves[0], "forced"
 
     elo = bot_config["target_elo"]
 
-    if elo < 1320:
-        weakness = 0.90 - ((elo - 100) / (1320 - 100)) * 0.80
-        if random.random() < weakness:
-            if elo < 500 and random.random() < 0.5:
-                with engine_lock:
-                    info = engine.analyse(
-                        board,
-                        chess.engine.Limit(time=0.05),
-                        multipv=min(5, len(legal_moves)),
-                    )
-                candidates = [entry["pv"][0] for entry in info if "pv" in entry and entry["pv"]]
-                if candidates:
-                    return candidates[-1], f"weak_{elo}"
-            return random.choice(legal_moves), f"random_{elo}"
-
+    # 1. Occasional realistic blunder (picks from weaker MultiPV candidate lines)
     if random.random() < bot_config["blunder_rate"]:
-        return random.choice(legal_moves), "blunder"
+        with engine_lock:
+            lines = engine.analyse(
+                board,
+                chess.engine.Limit(time=0.06),
+                multipv=min(6, len(legal_moves)),
+            )
+        candidates = [entry["pv"][0] for entry in lines if entry.get("pv")]
+        if len(candidates) >= 3:
+            slip_pool = candidates[len(candidates) // 2 :]
+            return random.choice(slip_pool), "BLUNDER"
+        return random.choice(legal_moves), "BLUNDER"
 
+    # 2. Sub-1320 Elo scaling (below Stockfish's native UCI_Elo floor)
+    if elo < 1320:
+        weakness = 0.85 - ((elo - 100) / (1320 - 100)) * 0.75
+        if random.random() < weakness:
+            with engine_lock:
+                lines = engine.analyse(
+                    board,
+                    chess.engine.Limit(time=0.05),
+                    multipv=min(5, len(legal_moves)),
+                )
+            candidates = [entry["pv"][0] for entry in lines if entry.get("pv")]
+            if candidates:
+                return random.choice(candidates[1:] or candidates), f"soft_{elo}"
+            return random.choice(legal_moves), f"rand_{elo}"
+
+    # 3. Standard target-Elo Stockfish move
     with engine_lock:
         result = engine.play(board, chess.engine.Limit(time=0.08))
     return result.move, f"sf_{elo}"
 
+
 def apply_move_and_record(game: dict, move: chess.Move, tag: str):
+    """Pushes a chosen move onto a game record, updates history, and refreshes evaluation."""
     board = chess.Board(game["fen"])
     move_num = board.fullmove_number
     is_white = board.turn == chess.WHITE
@@ -141,9 +175,10 @@ def apply_move_and_record(game: dict, move: chess.Move, tag: str):
     board.push(move)
 
     prefix = f"{move_num}. " if is_white else (f"{move_num}... " if not game["history"] else "")
-    game["history"].append(f"{prefix}{san}")
+    marker = " ??" if tag == "BLUNDER" else ""
+    game["history"].append(f"{prefix}{san}{marker}")
     game["fen"] = board.fen()
-    game["last_move"] = f"{san} ({tag})"
+    game["last_move"] = f"{san}{marker} [{tag}]"
 
     cp, label = evaluate_position(board)
     game["eval_cp"] = cp
@@ -152,74 +187,295 @@ def apply_move_and_record(game: dict, move: chess.Move, tag: str):
     if board.is_game_over():
         game["status"] = f"DONE ({board.result()})"
 
+
+# --- INTERACTIVE PLAYWRIGHT BROWSER WORKER ---
+
+def load_session_file() -> str | None:
+    """Decodes CHESSCOM_SESSION_B64 environment variable into a Playwright storage_state file."""
+    if not CHESSCOM_SESSION_B64:
+        return None
+    path = "/tmp/chesscom_state.json"
+    with open(path, "wb") as f:
+        f.write(base64.b64decode(CHESSCOM_SESSION_B64))
+    return path
+
+
+def parse_dom_board(page) -> tuple[chess.Board | None, chess.Color]:
+    """Reads Chess.com <wc-chess-board> / <chess-board> DOM classes into a python-chess Board."""
+    data = page.evaluate("""() => {
+        const boardEl = document.querySelector('wc-chess-board, chess-board');
+        if (!boardEl) return null;
+        const flipped = boardEl.classList.contains('flipped');
+        const pieces = Array.from(boardEl.querySelectorAll('.piece')).map(el => el.className);
+        return { flipped, pieces };
+    }""")
+    if not data or not data["pieces"]:
+        return None, chess.WHITE
+
+    bot_color = chess.BLACK if data["flipped"] else chess.WHITE
+    board = chess.Board.empty()
+    piece_map = {
+        "p": chess.PAWN, "n": chess.KNIGHT, "b": chess.BISHOP,
+        "r": chess.ROOK, "q": chess.QUEEN, "k": chess.KING,
+    }
+
+    for cls in data["pieces"]:
+        tokens = cls.split()
+        p_tok = next((t for t in tokens if len(t) == 2 and t[0] in ("w", "b") and t[1] in piece_map), None)
+        s_tok = next((t for t in tokens if t.startswith("square-") and len(t) == 9), None)
+        if p_tok and s_tok:
+            color = chess.WHITE if p_tok[0] == "w" else chess.BLACK
+            ptype = piece_map[p_tok[1]]
+            file_idx = int(s_tok[7]) - 1
+            rank_idx = int(s_tok[8]) - 1
+            if 0 <= file_idx <= 7 and 0 <= rank_idx <= 7:
+                board.set_piece_at(chess.square(file_idx, rank_idx), chess.Piece(ptype, color))
+
+    board.turn = bot_color
+    return board, bot_color
+
+
+def execute_dom_move(page, move: chess.Move):
+    """Translates a python-chess move into screen coordinates and clicks source & target squares."""
+    def sq_to_xy(sq: int):
+        f = chess.square_file(sq) + 1
+        r = chess.square_rank(sq) + 1
+        return page.evaluate(f"""() => {{
+            const boardEl = document.querySelector('wc-chess-board, chess-board');
+            const rect = boardEl.getBoundingClientRect();
+            const flipped = boardEl.classList.contains('flipped');
+            const col = flipped ? (8 - {f}) : ({f} - 1);
+            const row = flipped ? ({r} - 1) : (8 - {r});
+            const sqSize = rect.width / 8;
+            return {{
+                x: rect.left + (col + 0.5) * sqSize,
+                y: rect.top + (row + 0.5) * sqSize
+            }};
+        }}""")
+
+    src = sq_to_xy(move.from_square)
+    dst = sq_to_xy(move.to_square)
+    page.mouse.click(src["x"], src["y"])
+    time.sleep(0.14)
+    page.mouse.click(dst["x"], dst["y"])
+
+    # Handle pawn promotion dialog if applicable
+    if move.promotion:
+        time.sleep(0.25)
+        promo_char = chess.piece_symbol(move.promotion).lower()
+        promo_btn = page.locator(f".promotion-piece.{promo_char}, [data-piece='{promo_char}']").first
+        if promo_btn.count() > 0:
+            promo_btn.click()
+
+
+def capture_viewport(page):
+    """Captures a compressed JPEG snapshot of the Chromium viewport for /dash live preview."""
+    try:
+        jpg = page.screenshot(type="jpeg", quality=62)
+        with screenshot_lock:
+            latest_screenshot["bytes"] = jpg
+            latest_screenshot["ts"] = time.time()
+            latest_screenshot["url"] = page.url
+    except Exception:
+        pass
+
+
+def process_manual_commands(page, context):
+    """Executes user mouse clicks, keyboard typing, navigation, or session exports queued from /dash."""
+    while not browser_cmd_queue.empty():
+        cmd = browser_cmd_queue.get_nowait()
+        action = cmd.get("action")
+        try:
+            if action == "click":
+                x = float(cmd["x"])
+                y = float(cmd["y"])
+                page.mouse.move(x, y, steps=4)
+                page.mouse.click(x, y)
+            elif action == "type":
+                text = cmd.get("text", "")
+                if text:
+                    page.keyboard.type(text, delay=35)
+                if cmd.get("enter"):
+                    page.keyboard.press("Enter")
+            elif action == "key":
+                page.keyboard.press(cmd.get("key", "Enter"))
+            elif action == "goto":
+                url = cmd.get("url", "").strip()
+                if url:
+                    if not url.startswith("http"):
+                        url = "https://" + url
+                    page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            elif action == "export_session":
+                tmp_path = "/tmp/exported_state.json"
+                context.storage_state(path=tmp_path)
+                with open(tmp_path, "rb") as f:
+                    worker_status["exported_session_b64"] = base64.b64encode(f.read()).decode("utf-8")
+        except Exception as exc:
+            worker_status["detail"] = f"Remote action note: {str(exc)[:70]}"
+
+
+def chesscom_worker():
+    """Main Playwright automation loop managing Chess.com games and live /dash browser streaming."""
+    state_path = load_session_file()
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
+        ctx_kwargs = {
+            "viewport": {"width": 1280, "height": 800},
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        }
+        if state_path:
+            ctx_kwargs["storage_state"] = state_path
+
+        context = browser.new_context(**ctx_kwargs)
+        page = context.new_page()
+
+        start_url = "https://www.chess.com/play/online" if state_path else "https://www.chess.com/login"
+        page.goto(start_url, wait_until="domcontentloaded")
+        worker_status["state"] = "ONLINE"
+        worker_status["detail"] = "Browser ready (Use Live Browser Preview below for CAPTCHA/Login)"
+        capture_viewport(page)
+
+        while True:
+            try:
+                # 1. Always process remote user interactions from /dash first
+                process_manual_commands(page, context)
+
+                # 2. Update live browser screenshot frame
+                capture_viewport(page)
+
+                # 3. Skip automated game logic if user paused automation for CAPTCHA/login
+                if bot_config["manual_control"]:
+                    worker_status["state"] = "MANUAL"
+                    worker_status["detail"] = "Manual Remote Control active (Bot moves paused)"
+                    time.sleep(0.35)
+                    continue
+
+                # 4. Handle incoming direct challenges
+                if bot_config["auto_accept"]:
+                    accept_btn = page.locator("button:has-text('Accept')").first
+                    if accept_btn.is_visible():
+                        modal_loc = page.locator(".challenge-modal, .incoming-challenge, [class*='challenge']").first
+                        modal_text = modal_loc.inner_text() if modal_loc.count() > 0 else ""
+                        if bot_config["unrated_only"] and "Rated" in modal_text and "Unrated" not in modal_text:
+                            decline_btn = page.locator("button:has-text('Decline')").first
+                            if decline_btn.is_visible():
+                                decline_btn.click()
+                                worker_status["detail"] = "Declined rated challenge (Unrated-only guardrail)"
+                        else:
+                            accept_btn.click()
+                            worker_status["detail"] = "Accepted challenge, entering game..."
+                            time.sleep(1.2)
+
+                # 5. Play active live game
+                if "/game/live/" in page.url:
+                    game_id = page.url.split("/game/live/")[-1].split("?")[0]
+                    worker_status["state"] = "IN_GAME"
+                    worker_status["current_game_id"] = game_id
+                    worker_status["detail"] = f"Playing live game #{game_id}"
+
+                    board, _ = parse_dom_board(page)
+                    if board and len(board.piece_map()) > 2:
+                        if game_id not in active_games:
+                            active_games[game_id] = {
+                                "id": game_id,
+                                "opponent": f"Chess.com • #{game_id}",
+                                "fen": board.fen(),
+                                "status": "LIVE",
+                                "last_move": "Synced",
+                                "history": [],
+                                "eval_cp": 0,
+                                "eval_text": "0.0",
+                            }
+
+                        is_my_turn = page.evaluate("""() => {
+                            const bottomClock = document.querySelector('.board-player-bottom .clock-component, .player-bottom .clock-component');
+                            return bottomClock ? bottomClock.classList.contains('clock-player-turn') : false;
+                        }""")
+
+                        if is_my_turn and not board.is_game_over():
+                            time.sleep(random.uniform(0.6, 1.5))
+                            move, tag = choose_move(board)
+                            execute_dom_move(page, move)
+                            active_games[game_id]["fen"] = board.fen()
+                            apply_move_and_record(active_games[game_id], move, tag)
+                else:
+                    if worker_status["state"] == "IN_GAME":
+                        worker_status["games_played"] += 1
+                    worker_status["state"] = "ONLINE"
+                    worker_status["current_game_id"] = None
+                    worker_status["detail"] = "Listening on Chess.com (Click preview below to solve CAPTCHAs)"
+
+                time.sleep(0.45)
+            except Exception as exc:
+                worker_status["state"] = "RECOVERING"
+                worker_status["detail"] = f"Worker note: {str(exc)[:80]}"
+                time.sleep(2)
+
+
+# --- WEB ROUTES & REDESIGNED DASHBOARD ---
+
 LOGIN_HTML = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ThatOneBotAccount • Authenticate</title>
+  <title>ThatOneBotAccount • Unlock</title>
   <style>
     * { box-sizing: border-box; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background-color: #09090b;
-      background-image: radial-gradient(#1f1f24 1px, transparent 1px);
-      background-size: 24px 24px;
-      color: #fafafa;
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      padding: 20px;
+      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(circle at top, #18181b 0%, #09090b 65%);
+      color: #f4f4f5;
     }
-    .auth-card {
-      width: 100%; max-width: 380px; background: #111114;
-      border: 1px solid #242429; border-radius: 10px; padding: 28px;
-      box-shadow: 0 20px 50px rgba(0,0,0,0.65);
+    .card {
+      width: 100%; max-width: 360px; background: rgba(24, 24, 27, 0.85);
+      border: 1px solid #27272a; border-radius: 14px; padding: 28px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.6);
     }
-    .logo-row { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
-    .logo-box {
-      width: 28px; height: 28px; border-radius: 6px;
-      background: linear-gradient(135deg, #fafafa 0%, #71717a 100%);
-      color: #09090b; display: grid; place-items: center; font-weight: 700;
+    .badge {
+      display: inline-flex; align-items: center; gap: 8px; font-size: 0.78rem;
+      font-weight: 600; color: #34d399; background: rgba(16,185,129,0.12);
+      border: 1px solid rgba(16,185,129,0.25); padding: 4px 10px; border-radius: 999px;
+      margin-bottom: 14px;
     }
-    h1 { font-size: 1.15rem; margin: 0 0 6px 0; font-weight: 600; }
-    p { font-size: 0.84rem; color: #a1a1aa; margin: 0 0 20px 0; line-height: 1.45; }
-    input[type="password"] {
-      width: 100%; background: #09090b; border: 1px solid #2e2e34; border-radius: 6px;
-      padding: 11px 14px; color: #fafafa; font-family: ui-monospace, SFMono-Regular, monospace;
-      font-size: 1.1rem; letter-spacing: 0.25em; text-align: center; outline: none; margin-bottom: 14px;
+    h1 { font-size: 1.2rem; margin: 0 0 6px; }
+    p { font-size: 0.85rem; color: #a1a1aa; margin: 0 0 20px; }
+    input {
+      width: 100%; background: #09090b; border: 1px solid #3f3f46; border-radius: 8px;
+      padding: 12px; color: #fff; font-size: 1.15rem; letter-spacing: 0.3em;
+      text-align: center; outline: none; margin-bottom: 14px;
     }
-    input[type="password"]:focus {
-      border-color: #10b981;
-      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.15);
-    }
+    input:focus { border-color: #34d399; }
     button {
-      width: 100%; background: #fafafa; color: #09090b; border: none; border-radius: 6px;
-      padding: 10px 16px; font-size: 0.88rem; font-weight: 600; cursor: pointer;
+      width: 100%; background: #10b981; color: #052e16; border: none; border-radius: 8px;
+      padding: 11px; font-weight: 700; font-size: 0.9rem; cursor: pointer;
     }
-    button:hover { background: #e4e4e7; }
     .err {
-      background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35);
-      color: #f87171; font-size: 0.8rem; padding: 8px 12px; border-radius: 6px;
-      margin-bottom: 14px; text-align: center;
+      background: rgba(239,68,68,0.15); border: 1px solid rgba(239,68,68,0.35);
+      color: #fca5a5; font-size: 0.8rem; padding: 8px; border-radius: 8px;
+      margin-bottom: 12px; text-align: center;
     }
   </style>
 </head>
 <body>
-  <form class="auth-card" method="POST" action="/login">
-    <div class="logo-row">
-      <div class="logo-box">♞</div>
-      <span style="font-weight:600;font-size:0.9rem;">ThatOneBotAccount</span>
-    </div>
-    <h1>Control Plane Locked</h1>
-    <p>Enter your <code style="color:#10b981;">DASH_PIN</code> to access the Stockfish worker dashboard.</p>
-    {% if error %}
-      <div class="err">{{ error }}</div>
-    {% endif %}
+  <form class="card" method="POST" action="/login">
+    <div class="badge">♞ THATONEBOTACCOUNT</div>
+    <h1>Bot Control Plane</h1>
+    <p>Enter your dashboard PIN to manage engine strength, blunders, and the live browser.</p>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
     <input type="password" name="pin" placeholder="••••" autofocus required />
-    <button type="submit">Unlock Dashboard →</button>
+    <button type="submit">Unlock Control Plane</button>
   </form>
 </body>
 </html>
@@ -231,570 +487,424 @@ DASHBOARD_HTML = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ThatOneBotAccount • Control Plane</title>
+  <title>ThatOneBotAccount • Live Command</title>
   <style>
     :root {
-      --bg-canvas: #09090b;
-      --bg-surface: #111114;
-      --bg-elevated: #18181c;
-      --border-subtle: #242429;
-      --border-focus: #3f3f46;
-      --text-primary: #fafafa;
-      --text-secondary: #a1a1aa;
-      --text-muted: #71717a;
-      --accent-emerald: #10b981;
-      --accent-emerald-dim: rgba(16, 185, 129, 0.12);
-      --accent-amber: #f59e0b;
+      --bg: #09090b;
+      --panel: #121215;
+      --panel-2: #18181c;
+      --border: #27272a;
+      --text: #f4f4f5;
+      --muted: #a1a1aa;
+      --accent: #10b981;
+      --warn: #f59e0b;
     }
-
     * { box-sizing: border-box; }
-
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background-color: var(--bg-canvas);
-      background-image: radial-gradient(#1f1f24 1px, transparent 1px);
-      background-size: 24px 24px;
-      color: var(--text-primary);
-      margin: 0;
-      padding: 0;
-      min-height: 100vh;
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
-
-    .topbar {
-      background: rgba(9, 9, 11, 0.88);
-      backdrop-filter: blur(12px);
-      border-bottom: 1px solid var(--border-subtle);
-      padding: 14px 28px;
-      position: sticky;
-      top: 0;
-      z-index: 50;
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--border);
+      background: var(--panel);
     }
-    .topbar-inner {
-      max-width: 1120px; margin: 0 auto; display: flex;
-      justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
-    }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 0.95rem; }
+    .brand { display: flex; align-items: center; gap: 12px; }
     .brand-icon {
-      width: 24px; height: 24px; border-radius: 6px;
-      background: linear-gradient(135deg, #fafafa 0%, #71717a 100%);
-      color: #09090b; display: grid; place-items: center; font-weight: 700; font-size: 0.85rem;
+      width: 34px; height: 34px; border-radius: 8px; background: var(--accent);
+      color: #052e16; display: grid; place-items: center; font-weight: 800; font-size: 1.1rem;
     }
-    .slash { color: var(--text-muted); }
-    .service-tag {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem;
-      color: var(--text-secondary); background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle); padding: 2px 8px; border-radius: 5px;
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px;
+      border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: var(--panel-2); border: 1px solid var(--border);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+    .dot.manual { background: var(--warn); }
+    .layout {
+      max-width: 1320px; margin: 20px auto; padding: 0 20px;
+      display: grid; grid-template-columns: 350px 1fr; gap: 20px;
+    }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+    .stack { display: flex; flex-direction: column; gap: 20px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px;
+    }
+    h2 {
+      font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em;
+      color: var(--muted); margin: 0 0 14px; display: flex; justify-content: space-between; align-items: center;
+    }
+    .control-group { margin-bottom: 16px; }
+    .control-header {
+      display: flex; justify-content: space-between; font-size: 0.86rem;
+      margin-bottom: 6px; font-weight: 500;
+    }
+    .val-tag { color: var(--accent); font-family: monospace; font-weight: 700; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 9px 12px; background: var(--panel-2); border-radius: 8px;
+      border: 1px solid var(--border); margin-bottom: 8px; font-size: 0.84rem;
+    }
+    .btn {
+      width: 100%; padding: 9px 12px; border-radius: 8px; border: none;
+      font-weight: 600; font-size: 0.83rem; cursor: pointer; margin-top: 6px;
+    }
+    .btn-primary { background: var(--accent); color: #052e16; }
+    .btn-secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+    .btn-secondary:hover { border-color: #52525b; }
+    .btn-inline { width: auto; margin-top: 0; padding: 8px 12px; }
+
+    /* Interactive Browser Viewport */
+    .browser-toolbar {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+    }
+    .text-input {
+      flex: 1; min-width: 160px; background: #09090b; border: 1px solid var(--border);
+      color: var(--text); border-radius: 8px; padding: 8px 10px; font-size: 0.82rem;
+    }
+    .viewport-frame {
+      position: relative; width: 100%; background: #000; border: 1px solid var(--border);
+      border-radius: 8px; overflow: hidden; cursor: crosshair;
+    }
+    .viewport-frame img {
+      display: block; width: 100%; height: auto; user-select: none;
+    }
+    .click-ripple {
+      position: absolute; width: 18px; height: 18px; border-radius: 50%;
+      border: 2px solid #10b981; background: rgba(16,185,129,0.35);
+      transform: translate(-50%, -50%); pointer-events: none;
+      animation: fadeRipple 0.6s ease-out forwards;
+    }
+    @keyframes fadeRipple {
+      from { opacity: 1; transform: translate(-50%, -50%) scale(0.6); }
+      to { opacity: 0; transform: translate(-50%, -50%) scale(1.8); }
     }
 
-    .right-nav { display: flex; align-items: center; gap: 10px; }
-    .status-pill {
-      display: inline-flex; align-items: center; gap: 7px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.75rem;
-      font-weight: 500; padding: 5px 11px; border-radius: 999px;
-      background: var(--accent-emerald-dim); color: var(--accent-emerald);
-      border: 1px solid rgba(16, 185, 129, 0.28);
+    /* Board & Telemetry */
+    .board-wrap { display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; }
+    .chessboard {
+      width: 280px; height: 280px; display: grid; grid-template-columns: repeat(8, 1fr);
+      border: 2px solid var(--border); border-radius: 8px; overflow: hidden; flex-shrink: 0;
     }
-    .pulse-dot {
-      width: 7px; height: 7px; border-radius: 50%;
-      background: var(--accent-emerald); box-shadow: 0 0 8px var(--accent-emerald);
+    .sq { display: grid; place-items: center; font-size: 1.4rem; user-select: none; line-height: 1; }
+    .sq.light { background: #d6d3d1; color: #18181b; }
+    .sq.dark { background: #57534e; color: #18181b; }
+    .telemetry { flex: 1; min-width: 220px; }
+    .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+    .stat-box {
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px;
     }
-    .logout-link {
-      font-size: 0.78rem; color: var(--text-muted); text-decoration: none;
-      padding: 5px 10px; border-radius: 6px; border: 1px solid var(--border-subtle);
-      background: var(--bg-surface);
+    .stat-label { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; }
+    .stat-val { font-size: 0.92rem; font-weight: 700; margin-top: 2px; font-family: monospace; }
+    .moves-box {
+      background: #09090b; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; height: 125px; overflow-y: auto; font-family: monospace;
+      font-size: 0.8rem; line-height: 1.55; color: #d4d4d8;
     }
-    .logout-link:hover { color: var(--text-primary); border-color: var(--border-focus); }
-
-    .main {
-      max-width: 1120px; margin: 26px auto; padding: 0 24px;
-      display: grid; grid-template-columns: 330px 1fr; gap: 20px; align-items: start;
+    .blunder-hit { color: #fbbf24; font-weight: 700; }
+    select, textarea {
+      width: 100%; background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+      font-size: 0.82rem;
     }
-    @media (max-width: 880px) { .main { grid-template-columns: 1fr; } }
-
-    .panel {
-      background: var(--bg-surface); border: 1px solid var(--border-subtle);
-      border-radius: 8px; overflow: hidden;
-    }
-    .panel-header {
-      padding: 13px 18px; border-bottom: 1px solid var(--border-subtle);
-      display: flex; justify-content: space-between; align-items: center;
-      background: rgba(24, 24, 28, 0.45);
-    }
-    .panel-title {
-      font-size: 0.8rem; font-weight: 600; text-transform: uppercase;
-      letter-spacing: 0.06em; color: var(--text-secondary); margin: 0;
-    }
-    .panel-body { padding: 18px; }
-
-    .game-item {
-      padding: 11px 13px; border-radius: 6px; background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle); margin-bottom: 10px; cursor: pointer;
-      transition: border-color 0.15s ease, background 0.15s ease;
-    }
-    .game-item:hover { border-color: var(--border-focus); background: #1f1f24; }
-    .game-item.active { border-color: var(--accent-emerald); background: rgba(16, 185, 129, 0.06); }
-    .game-row-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
-    .game-opp { font-size: 0.86rem; font-weight: 600; color: var(--text-primary); }
-    .game-badge {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.68rem;
-      padding: 2px 6px; border-radius: 4px; background: #27272a;
-      color: var(--accent-emerald); border: 1px solid #3f3f46;
-    }
-    .game-sub { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: var(--text-muted); }
-
-    .sliders-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; margin-bottom: 20px; }
-    @media (max-width: 600px) { .sliders-grid { grid-template-columns: 1fr; } }
-
-    .control-card {
-      background: var(--bg-elevated); border: 1px solid var(--border-subtle);
-      border-radius: 6px; padding: 14px;
-    }
-    .control-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
-    .control-label { font-size: 0.8rem; font-weight: 500; color: var(--text-secondary); }
-    .control-readout {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1.15rem; font-weight: 600;
-      color: var(--text-primary); background: var(--bg-canvas); border: 1px solid var(--border-subtle);
-      padding: 2px 9px; border-radius: 5px;
-    }
-    .tier-sub { font-size: 0.72rem; color: var(--accent-emerald); display: block; margin-top: 2px; }
-
-    input[type=range] {
-      -webkit-appearance: none; width: 100%; height: 5px;
-      background: #27272a; border-radius: 999px; outline: none; cursor: pointer;
-    }
-    input[type=range]::-webkit-slider-thumb {
-      -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%;
-      background: #fafafa; border: 2px solid var(--accent-emerald);
-      box-shadow: 0 0 8px rgba(16, 185, 129, 0.45); cursor: pointer;
-    }
-    .scale-ticks {
-      display: flex; justify-content: space-between;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.66rem;
-      color: var(--text-muted); margin-top: 7px;
-    }
-
-    .board-stage { display: flex; justify-content: center; align-items: stretch; gap: 14px; }
-    .eval-wrapper { display: flex; flex-direction: column; align-items: center; gap: 6px; }
-    .eval-bar {
-      width: 22px; flex: 1; min-height: 360px; background: #1f1f24;
-      border: 1px solid var(--border-focus); border-radius: 5px; overflow: hidden;
-      display: flex; flex-direction: column; justify-content: flex-end;
-    }
-    .eval-fill { width: 100%; height: 50%; background: #fafafa; transition: height 0.35s ease; }
-    .eval-score {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.72rem; color: var(--text-secondary); font-weight: 600;
-    }
-
-    #board {
-      width: 100%;
-      max-width: 392px;
-      border-radius: 6px;
-      overflow: hidden;
-      border: 1px solid var(--border-focus);
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-    }
-
-    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; justify-content: center; }
-    button {
-      font-size: 0.8rem; font-weight: 500; padding: 8px 13px; border-radius: 6px;
-      cursor: pointer; transition: all 0.15s ease; border: 1px solid transparent;
-    }
-    .btn-primary { background: #fafafa; color: #09090b; font-weight: 600; }
-    .btn-primary:hover { background: #e4e4e7; }
-    .btn-accent {
-      background: var(--accent-emerald-dim); color: var(--accent-emerald);
-      border-color: rgba(16, 185, 129, 0.35);
-    }
-    .btn-accent.running {
-      background: rgba(245, 158, 11, 0.14); color: var(--accent-amber);
-      border-color: rgba(245, 158, 11, 0.4);
-    }
-    .btn-secondary {
-      background: var(--bg-elevated); color: var(--text-primary);
-      border-color: var(--border-subtle);
-    }
-    .btn-secondary:hover { border-color: var(--border-focus); background: #222227; }
-    .btn-full { width: 100%; margin-top: 4px; }
-
-    .pgn-box {
-      margin-top: 14px; background: var(--bg-canvas); border: 1px solid var(--border-subtle);
-      border-radius: 6px; padding: 10px 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.74rem;
-      color: var(--text-primary); max-height: 76px; overflow-y: auto; line-height: 1.55;
-    }
-    .telemetry-box {
-      margin-top: 8px; background: var(--bg-canvas); border: 1px solid var(--border-subtle);
-      border-radius: 6px; padding: 8px 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.7rem;
-      color: var(--text-secondary); word-break: break-all;
-    }
-    .muted-lbl { color: var(--text-muted); user-select: none; }
   </style>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <div class="brand-icon">♞</div>
-        <span>ThatOneBotAccount</span>
-        <span class="slash">/</span>
-        <span class="service-tag">stockfish-worker</span>
+  <header>
+    <div class="brand">
+      <div class="brand-icon">♞</div>
+      <div>
+        <div style="font-weight:700;font-size:0.96rem;">ThatOneBotAccount</div>
+        <div style="font-size:0.75rem;color:var(--muted);" id="worker-detail">Syncing status...</div>
       </div>
-      <div class="right-nav">
-        <div class="status-pill">
-          <span class="pulse-dot"></span>
-          <span id="statusBadge">Loading GUI...</span>
-        </div>
-        <a href="/logout" class="logout-link">Lock</a>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <div class="pill">
+        <span class="dot" id="worker-dot"></span>
+        <span id="worker-state">LOADING</span>
       </div>
+      <a href="/logout" style="color:var(--muted);font-size:0.8rem;text-decoration:none;">Lock</a>
     </div>
   </header>
 
-  <main class="main">
-    <section class="panel">
-      <div class="panel-header">
-        <h2 class="panel-title">Sessions & Demos</h2>
-        <span class="service-tag" id="gameCount">3</span>
-      </div>
-      <div class="panel-body">
-        <div id="gameList">Loading sessions...</div>
-        <button class="btn-primary btn-full" onclick="createTestGame()">+ New Blank Match</button>
-      </div>
-    </section>
+  <main class="layout">
+    <div class="stack">
+      <section class="card">
+        <h2>Engine & Humanizer</h2>
+        <div class="control-group">
+          <div class="control-header">
+            <span>Target Elo</span>
+            <span class="val-tag" id="elo-val">1500</span>
+          </div>
+          <input type="range" id="elo-slider" min="100" max="3000" step="25" value="1500" />
+        </div>
 
-    <section class="panel">
-      <div class="panel-header">
-        <h2 class="panel-title" id="selectedTitle">Session Inspector</h2>
-        <span class="service-tag" id="turnTag">WHITE TO MOVE</span>
-      </div>
-      <div class="panel-body">
+        <div class="control-group">
+          <div class="control-header">
+            <span>Occasional Blunder Rate</span>
+            <span class="val-tag" id="blunder-val">12%</span>
+          </div>
+          <input type="range" id="blunder-slider" min="0" max="50" step="1" value="12" />
+        </div>
 
-        <div class="sliders-grid">
-          <div class="control-card">
-            <div class="control-header">
-              <div>
-                <span class="control-label">Target Engine Elo</span>
-                <span class="tier-sub" id="eloTierLabel">Club Player</span>
+        <div class="toggle-row" style="border-color: rgba(245, 158, 11, 0.4);">
+          <span><strong>Manual Mode</strong> (Pause bot for CAPTCHA)</span>
+          <input type="checkbox" id="manual-toggle" onchange="saveConfig()" />
+        </div>
+
+        <div class="toggle-row">
+          <span>Unrated Challenges Only</span>
+          <input type="checkbox" id="unrated-toggle" checked />
+        </div>
+
+        <div class="toggle-row">
+          <span>Auto-Accept Challenges</span>
+          <input type="checkbox" id="accept-toggle" checked />
+        </div>
+
+        <button class="btn btn-primary" onclick="saveConfig()">Apply Live Settings</button>
+        <button class="btn btn-secondary" onclick="exportSession()">Export Session Cookie (Base64)</button>
+        <textarea id="session-out" rows="2" placeholder="Click 'Export Session Cookie' after logging in to copy CHESSCOM_SESSION_B64..." style="margin-top:8px;font-family:monospace;font-size:0.72rem;" readonly></textarea>
+      </section>
+
+      <section class="card">
+        <h2>Sandbox & Move Log</h2>
+        <select id="game-select" onchange="refreshState()" style="margin-bottom:12px;"></select>
+        <div class="board-wrap">
+          <div class="chessboard" id="board"></div>
+          <div class="telemetry">
+            <div class="stat-grid">
+              <div class="stat-box">
+                <div class="stat-label">Eval</div>
+                <div class="stat-val" id="eval-text">+0.2</div>
               </div>
-              <div class="control-readout" id="eloVal">{{ elo }}</div>
-            </div>
-            <input type="range" id="eloSlider" min="100" max="3190" step="10" value="{{ elo }}"
-                   oninput="previewElo(this.value)"
-                   onchange="updateConfig()" />
-            <div class="scale-ticks">
-              <span>100</span>
-              <span>1320</span>
-              <span>2200</span>
-              <span>3190</span>
-            </div>
-          </div>
-
-          <div class="control-card">
-            <div class="control-header">
-              <div>
-                <span class="control-label">Blunder Chance</span>
-                <span class="tier-sub" style="color:#a1a1aa;">Random override</span>
+              <div class="stat-box">
+                <div class="stat-label">Last Move</div>
+                <div class="stat-val" id="last-move" style="font-size:0.8rem;">Ready</div>
               </div>
-              <div class="control-readout" id="blunderVal">{{ blunder_pct }}%</div>
             </div>
-            <input type="range" id="blunderSlider" min="0" max="100" step="5" value="{{ blunder_pct }}"
-                   oninput="document.getElementById('blunderVal').innerText = this.value + '%'"
-                   onchange="updateConfig()" />
-            <div class="scale-ticks">
-              <span>0%</span>
-              <span>25%</span>
-              <span>50%</span>
-              <span>100%</span>
-            </div>
+            <div class="moves-box" id="move-log"></div>
           </div>
         </div>
+        <div style="display:flex;gap:8px;margin-top:10px;">
+          <button class="btn btn-secondary" onclick="stepSandbox()">Test Move</button>
+          <button class="btn btn-secondary" onclick="resetSandbox()">Reset</button>
+        </div>
+      </section>
+    </div>
 
-        <div class="board-stage">
-          <div class="eval-wrapper" title="Stockfish Evaluation (White perspective)">
-            <span class="eval-score" id="evalScore">+0.4</span>
-            <div class="eval-bar">
-              <div class="eval-fill" id="evalFill"></div>
-            </div>
-          </div>
-          <div id="board"></div>
-        </div>
+    <section class="card">
+      <h2>
+        <span>Interactive Chromium Preview (Click anywhere to solve CAPTCHA / Login)</span>
+        <span id="browser-url" style="font-family:monospace;font-size:0.72rem;color:#34d399;text-transform:none;"></span>
+      </h2>
 
-        <div class="btn-row">
-          <button class="btn-primary" onclick="forceBotMove()">▶ Step Bot Move</button>
-          <button class="btn-accent" id="autoBtn" onclick="toggleAutoPlay()">⚡ Auto-Play Bot vs Bot</button>
-          <button class="btn-secondary" onclick="if(board) board.flip()">⇅ Flip</button>
-          <button class="btn-secondary" onclick="resetSelectedGame()">↺ Reset</button>
-        </div>
+      <div class="browser-toolbar">
+        <input type="text" id="nav-url" class="text-input" placeholder="https://www.chess.com/play/online" />
+        <button class="btn btn-secondary btn-inline" onclick="browserGoto()">Go</button>
+        <button class="btn btn-secondary btn-inline" onclick="browserGoto('https://www.chess.com/login')">Login Page</button>
+        <button class="btn btn-secondary btn-inline" onclick="browserGoto('https://www.chess.com/play/online')">Play Lobby</button>
+      </div>
 
-        <div class="pgn-box" id="pgnBox">
-          <span class="muted-lbl">MOVES:</span> —
-        </div>
-        <div class="telemetry-box" id="fenText">
-          <span class="muted-lbl">FEN:</span> waiting...
-        </div>
+      <div class="browser-toolbar">
+        <input type="text" id="type-input" class="text-input" placeholder="Type text into focused browser input (e.g. username or password)..." onkeydown="if(event.key==='Enter') browserType(true)" />
+        <button class="btn btn-primary btn-inline" onclick="browserType(false)">Type</button>
+        <button class="btn btn-secondary btn-inline" onclick="browserType(true)">Type + Enter</button>
+      </div>
+
+      <div class="viewport-frame" id="viewport-frame" onclick="handleViewportClick(event)">
+        <img id="browser-screen" src="/api/browser/screen" alt="Live Browser Stream" />
       </div>
     </section>
   </main>
 
   <script>
-    let games = {};
-    let selectedId = null;
-    let board = null;
-    let chessGame = null;
-    let autoPlayTimer = null;
+    const PIECES = {
+      P: "♙", N: "♘", B: "♗", R: "♖", Q: "♕", K: "♔",
+      p: "♟", n: "♞", b: "♝", r: "♜", q: "♛", k: "♚"
+    };
 
-    // Takes SERVER.com and explicitly builds https://SERVER.com + "/" + WHATEVER
-    function buildAssetUrl(serverDomain, whateverPath) {
-      const cleanServer = serverDomain.replace(/^https?:\\/\\//, '').replace(/\\/+$/, '');
-      const cleanPath = whateverPath.replace(/^\\/+/, '');
-      return 'https://' + cleanServer + '/' + cleanPath;
-    }
+    const eloSlider = document.getElementById("elo-slider");
+    const blunderSlider = document.getElementById("blunder-slider");
+    eloSlider.oninput = () => document.getElementById("elo-val").textContent = eloSlider.value;
+    blunderSlider.oninput = () => document.getElementById("blunder-val").textContent = blunderSlider.value + "%";
 
-    function loadCSS(href) {
-      const l = document.createElement('link');
-      l.rel = 'stylesheet';
-      l.href = href;
-      document.head.appendChild(l);
-    }
+    // Live interactive browser click handler (scales click to 1280x800 Playwright viewport)
+    async function handleViewportClick(e) {
+      const frame = document.getElementById("viewport-frame");
+      const rect = frame.getBoundingClientRect();
+      const relX = (e.clientX - rect.left) / rect.width;
+      const relY = (e.clientY - rect.top) / rect.height;
+      const targetX = Math.round(relX * 1280);
+      const targetY = Math.round(relY * 800);
 
-    function loadScript(src) {
-      return new Promise((resolve, reject) => {
-        const s = document.createElement('script');
-        s.src = src;
-        s.onload = resolve;
-        s.onerror = reject;
-        document.body.appendChild(s);
+      // Visual click ripple feedback
+      const ripple = document.createElement("div");
+      ripple.className = "click-ripple";
+      ripple.style.left = (e.clientX - rect.left) + "px";
+      ripple.style.top = (e.clientY - rect.top) + "px";
+      frame.appendChild(ripple);
+      setTimeout(() => ripple.remove(), 650);
+
+      await fetch("/api/browser/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "click", x: targetX, y: targetY })
       });
+      setTimeout(refreshScreen, 350);
     }
 
-    async function bootChessGUI() {
-      const SERVER = 'unpkg.com';
-      const PIECE_SERVER = 'chessboardjs.com';
-
-      loadCSS(buildAssetUrl(SERVER, '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css'));
-
-      await loadScript(buildAssetUrl(SERVER, 'jquery@3.7.1/dist/jquery.min.js'));
-      await loadScript(buildAssetUrl(SERVER, 'chess.js@0.10.3/chess.js'));
-      await loadScript(buildAssetUrl(SERVER, '@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js'));
-
-      const pieceUrl = buildAssetUrl(PIECE_SERVER, 'img/chesspieces/wikipedia/{piece}.png');
-
-      chessGame = new Chess();
-      board = Chessboard('board', {
-        draggable: true,
-        position: 'start',
-        pieceTheme: pieceUrl,
-        onDragStart: onDragStart,
-        onDrop: onDrop,
-        onSnapEnd: () => board.position(chessGame.fen())
+    async function browserType(pressEnter) {
+      const box = document.getElementById("type-input");
+      const text = box.value;
+      box.value = "";
+      await fetch("/api/browser/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "type", text, enter: pressEnter })
       });
-
-      document.getElementById('statusBadge').innerText = 'Engine Ready';
-      await loadGames();
+      setTimeout(refreshScreen, 350);
     }
 
-    function getTierName(elo) {
-      elo = Number(elo);
-      if (elo < 500) return 'Novice / Blunder Mode';
-      if (elo < 1000) return 'Casual Beginner';
-      if (elo < 1320) return 'Intermediate';
-      if (elo < 1800) return 'Club Player';
-      if (elo < 2300) return 'Tournament / CM';
-      if (elo < 2700) return 'Grandmaster';
-      return 'Superhuman Engine';
-    }
-
-    function previewElo(val) {
-      document.getElementById('eloVal').innerText = val;
-      document.getElementById('eloTierLabel').innerText = getTierName(val);
-    }
-
-    function onDragStart(source, piece) {
-      if (!chessGame || chessGame.game_over()) return false;
-      if ((chessGame.turn() === 'w' && piece.search(/^b/) !== -1) ||
-          (chessGame.turn() === 'b' && piece.search(/^w/) !== -1)) {
-        return false;
-      }
-    }
-
-    async function onDrop(source, target) {
-      const move = chessGame.move({ from: source, to: target, promotion: 'q' });
-      if (move === null) return 'snapback';
-
-      if (selectedId) {
-        document.getElementById('statusBadge').innerText = 'Computing Move...';
-        const res = await fetch(`/api/games/${selectedId}/human_move`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ uci: move.from + move.to + (move.promotion || '') })
-        });
-        const data = await res.json();
-        if (data.game) {
-          games[selectedId] = data.game;
-          syncBoardToGame(data.game);
-        }
-        document.getElementById('statusBadge').innerText = 'Engine Ready';
-        renderGameList();
-      }
-    }
-
-    function updateEvalBar(cp, text) {
-      document.getElementById('evalScore').innerText = text || '0.0';
-      const clamped = Math.max(-800, Math.min(800, cp || 0));
-      const pct = 50 + (clamped / 800) * 45;
-      document.getElementById('evalFill').style.height = `${pct}%`;
-    }
-
-    function syncBoardToGame(g) {
-      if (!chessGame || !board) return;
-      chessGame.load(g.fen);
-      board.position(g.fen, false);
-      document.getElementById('selectedTitle').innerText = `${g.opponent}`;
-      document.getElementById('turnTag').innerText =
-        chessGame.game_over() ? g.status : (chessGame.turn() === 'w' ? 'WHITE TO MOVE' : 'BLACK TO MOVE');
-
-      updateEvalBar(g.eval_cp, g.eval_text);
-
-      const movesStr = (g.history && g.history.length) ? g.history.join(' ') : '—';
-      document.getElementById('pgnBox').innerHTML = `<span class="muted-lbl">MOVES:</span> ${movesStr}`;
-      document.getElementById('fenText').innerHTML =
-        `<span class="muted-lbl">LAST:</span> ${g.last_move} &nbsp;|&nbsp; <span class="muted-lbl">FEN:</span> ${g.fen}`;
-    }
-
-    function renderGameList() {
-      const list = document.getElementById('gameList');
-      list.innerHTML = '';
-      const ids = Object.keys(games);
-      document.getElementById('gameCount').innerText = ids.length;
-
-      if (!ids.length) {
-        list.innerHTML = '<p style="color:#71717a;font-size:0.85rem;">No active sessions.</p>';
-        return;
-      }
-      if (!selectedId || !games[selectedId]) selectedId = ids[0];
-
-      ids.forEach(id => {
-        const g = games[id];
-        const div = document.createElement('div');
-        div.className = 'game-item' + (id === selectedId ? ' active' : '');
-        div.onclick = () => {
-          selectedId = id;
-          syncBoardToGame(games[selectedId]);
-          renderGameList();
-        };
-        div.innerHTML = `
-          <div class="game-row-top">
-            <span class="game-opp">${g.opponent}</span>
-            <span class="game-badge">${g.eval_text || '0.0'}</span>
-          </div>
-          <div class="game-sub">${g.status} • ${g.last_move}</div>
-        `;
-        list.appendChild(div);
+    async function browserGoto(presetUrl) {
+      const url = presetUrl || document.getElementById("nav-url").value;
+      if (!url) return;
+      await fetch("/api/browser/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "goto", url })
       });
+      setTimeout(refreshScreen, 800);
     }
 
-    async function loadGames() {
-      const res = await fetch('/api/games');
-      const data = await res.json();
-      games = data.games;
-      previewElo(data.target_elo);
-      document.getElementById('eloSlider').value = data.target_elo;
-      const bPct = Math.round(data.blunder_rate * 100);
-      document.getElementById('blunderSlider').value = bPct;
-      document.getElementById('blunderVal').innerText = bPct + '%';
-
-      if (!selectedId && Object.keys(games).length > 0) {
-        selectedId = Object.keys(games)[0];
-      }
-      renderGameList();
-      if (selectedId && games[selectedId]) {
-        syncBoardToGame(games[selectedId]);
-      }
-    }
-
-    async function updateConfig() {
-      const elo = Number(document.getElementById('eloSlider').value);
-      const blunder = Number(document.getElementById('blunderSlider').value) / 100.0;
-      const badge = document.getElementById('statusBadge');
-      badge.innerText = 'Syncing Config...';
-      await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ elo: elo, blunder_rate: blunder })
+    async function exportSession() {
+      await fetch("/api/browser/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "export_session" })
       });
-      badge.innerText = `Elo ${elo} • ${Math.round(blunder * 100)}% Blunder`;
+      setTimeout(refreshState, 700);
     }
 
-    async function createTestGame() {
-      const id = 'match-' + Math.floor(Math.random() * 9000 + 1000);
-      await fetch('/api/games', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: id, opponent: `Custom Match #${id.split('-')[1]}` })
-      });
-      selectedId = id;
-      await loadGames();
+    function refreshScreen() {
+      const img = document.getElementById("browser-screen");
+      img.src = "/api/browser/screen?t=" + Date.now();
     }
 
-    async function forceBotMove() {
-      if (!selectedId) return;
-      document.getElementById('statusBadge').innerText = 'Computing Move...';
-      const res = await fetch(`/api/games/${selectedId}/move`, { method: 'POST' });
-      const data = await res.json();
-      if (data.game) {
-        games[selectedId] = data.game;
-        syncBoardToGame(data.game);
-        renderGameList();
-        if (chessGame && chessGame.game_over() && autoPlayTimer) {
-          toggleAutoPlay();
+    function renderBoard(fen) {
+      const boardEl = document.getElementById("board");
+      boardEl.innerHTML = "";
+      const rows = fen.split(" ")[0].split("/");
+      for (let r = 0; r < 8; r++) {
+        let col = 0;
+        for (const ch of rows[r]) {
+          if (/\\d/.test(ch)) {
+            const empty = parseInt(ch, 10);
+            for (let i = 0; i < empty; i++) addSquare(boardEl, r, col++, "");
+          } else {
+            addSquare(boardEl, r, col++, PIECES[ch] || "");
+          }
         }
       }
-      document.getElementById('statusBadge').innerText = 'Engine Ready';
     }
 
-    function toggleAutoPlay() {
-      const btn = document.getElementById('autoBtn');
-      if (autoPlayTimer) {
-        clearInterval(autoPlayTimer);
-        autoPlayTimer = null;
-        btn.classList.remove('running');
-        btn.innerText = '⚡ Auto-Play Bot vs Bot';
-      } else {
-        btn.classList.add('running');
-        btn.innerText = '⏹ Stop Auto-Play';
-        forceBotMove();
-        autoPlayTimer = setInterval(forceBotMove, 1100);
-      }
+    function addSquare(parent, r, c, symbol) {
+      const sq = document.createElement("div");
+      sq.className = "sq " + ((r + c) % 2 === 0 ? "light" : "dark");
+      sq.textContent = symbol;
+      parent.appendChild(sq);
     }
 
-    async function resetSelectedGame() {
-      if (!selectedId) return;
-      if (autoPlayTimer) toggleAutoPlay();
-      const res = await fetch(`/api/games/${selectedId}/reset`, { method: 'POST' });
+    async function saveConfig() {
+      await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_elo: parseInt(eloSlider.value, 10),
+          blunder_rate: parseInt(blunderSlider.value, 10) / 100,
+          unrated_only: document.getElementById("unrated-toggle").checked,
+          auto_accept: document.getElementById("accept-toggle").checked,
+          manual_control: document.getElementById("manual-toggle").checked
+        })
+      });
+      refreshState();
+    }
+
+    async function stepSandbox() {
+      const id = document.getElementById("game-select").value;
+      await fetch(`/api/games/${id}/step`, { method: "POST" });
+      refreshState();
+    }
+
+    async function resetSandbox() {
+      const id = document.getElementById("game-select").value;
+      await fetch(`/api/games/${id}/reset`, { method: "POST" });
+      refreshState();
+    }
+
+    let initializedControls = false;
+
+    async function refreshState() {
+      const res = await fetch("/api/state");
+      if (!res.ok) return;
       const data = await res.json();
-      if (data.game) {
-        games[selectedId] = data.game;
-        syncBoardToGame(data.game);
-        renderGameList();
+
+      document.getElementById("worker-state").textContent = data.worker.state;
+      document.getElementById("worker-detail").textContent = data.worker.detail;
+      document.getElementById("browser-url").textContent = data.browser_url || "";
+      if (data.worker.exported_session_b64) {
+        document.getElementById("session-out").value = data.worker.exported_session_b64;
+      }
+
+      const dot = document.getElementById("worker-dot");
+      dot.className = "dot" + (data.worker.state === "MANUAL" ? " manual" : "");
+
+      if (!initializedControls) {
+        eloSlider.value = data.config.target_elo;
+        document.getElementById("elo-val").textContent = data.config.target_elo;
+        const pct = Math.round(data.config.blunder_rate * 100);
+        blunderSlider.value = pct;
+        document.getElementById("blunder-val").textContent = pct + "%";
+        document.getElementById("unrated-toggle").checked = data.config.unrated_only;
+        document.getElementById("accept-toggle").checked = data.config.auto_accept;
+        document.getElementById("manual-toggle").checked = data.config.manual_control;
+        initializedControls = true;
+      }
+
+      const sel = document.getElementById("game-select");
+      const prev = sel.value;
+      const ids = Object.keys(data.games);
+      sel.innerHTML = ids.map(id => `<option value="${id}">${data.games[id].opponent} (${data.games[id].status})</option>`).join("");
+      if (prev && data.games[prev]) sel.value = prev;
+      else if (data.worker.current_game_id && data.games[data.worker.current_game_id]) sel.value = data.worker.current_game_id;
+
+      const g = data.games[sel.value] || Object.values(data.games)[0];
+      if (g) {
+        renderBoard(g.fen);
+        document.getElementById("eval-text").textContent = g.eval_text;
+        document.getElementById("last-move").textContent = g.last_move;
+        document.getElementById("move-log").innerHTML = g.history.map(m =>
+          m.includes("??") ? `<span class="blunder-hit">${m}</span>` : m
+        ).join(" ");
       }
     }
 
-    bootChessGUI();
+    refreshState();
+    setInterval(refreshState, 2000);
+    setInterval(refreshScreen, 900);
   </script>
 </body>
 </html>
 """
 
+
 @app.route("/")
-@app.route("/health")
-def health_check():
-    return jsonify({
-        "status": "ok",
-        "bot": "ThatOneBotAccount",
-        "elo": bot_config["target_elo"],
-        "blunder_rate": bot_config["blunder_rate"],
-    }), 200
+def index():
+    return redirect(url_for("dashboard"))
+
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -803,128 +913,92 @@ def login():
         if request.form.get("pin", "") == DASH_PIN:
             session["authenticated"] = True
             return redirect(url_for("dashboard"))
-        error = "Invalid PIN. Try again."
+        error = "Invalid PIN"
     return render_template_string(LOGIN_HTML, error=error)
+
 
 @app.route("/logout")
 def logout():
     session.clear()
     return redirect(url_for("login"))
 
+
 @app.route("/dash")
 @require_pin
 def dashboard():
-    return render_template_string(
-        DASHBOARD_HTML,
-        elo=bot_config["target_elo"],
-        blunder_pct=int(bot_config["blunder_rate"] * 100),
-    )
+    return render_template_string(DASHBOARD_HTML)
 
-@app.route("/api/games", methods=["GET"])
+
+@app.route("/api/browser/screen")
 @require_pin
-def list_games():
+def api_browser_screen():
+    with screenshot_lock:
+        img = latest_screenshot["bytes"]
+    if not img:
+        return Response(status=204)
+    return Response(img, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.route("/api/browser/action", methods=["POST"])
+@require_pin
+def api_browser_action():
+    payload = request.get_json(silent=True) or {}
+    browser_cmd_queue.put(payload)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/state")
+@require_pin
+def api_state():
+    with screenshot_lock:
+        current_url = latest_screenshot["url"]
     return jsonify({
+        "config": bot_config,
+        "worker": worker_status,
         "games": active_games,
-        "target_elo": bot_config["target_elo"],
-        "blunder_rate": bot_config["blunder_rate"],
+        "browser_url": current_url,
     })
 
-@app.route("/api/games", methods=["POST"])
-@require_pin
-def add_game():
-    data = request.get_json(silent=True) or {}
-    gid = data.get("id", f"session-{len(active_games) + 1}")
-    start_fen = data.get("fen", chess.STARTING_FEN)
-    active_games[gid] = {
-        "id": gid,
-        "opponent": data.get("opponent", "Challenger"),
-        "fen": start_fen,
-        "initial_fen": start_fen,
-        "status": "LIVE",
-        "last_move": "None",
-        "history": [],
-        "eval_cp": 20,
-        "eval_text": "+0.2",
-    }
-    return jsonify({"ok": True, "game": active_games[gid]}), 201
-
-@app.route("/api/games/<game_id>/human_move", methods=["POST"])
-@require_pin
-def human_move_and_reply(game_id):
-    game = active_games.get(game_id)
-    if not game:
-        return jsonify({"error": "Game not found"}), 404
-
-    data = request.get_json(silent=True) or {}
-    uci = data.get("uci", "")
-    board = chess.Board(game["fen"])
-
-    try:
-        human_move = chess.Move.from_uci(uci)
-        if human_move not in board.legal_moves:
-            return jsonify({"error": "Illegal move"}), 400
-    except ValueError:
-        return jsonify({"error": "Invalid UCI"}), 400
-
-    apply_move_and_record(game, human_move, "human")
-
-    board = chess.Board(game["fen"])
-    if not board.is_game_over():
-        bot_move, decision = choose_move(board)
-        apply_move_and_record(game, bot_move, decision)
-
-    return jsonify({"ok": True, "game": game})
-
-@app.route("/api/games/<game_id>/move", methods=["POST"])
-@require_pin
-def trigger_game_move(game_id):
-    game = active_games.get(game_id)
-    if not game:
-        return jsonify({"error": "Game not found"}), 404
-
-    board = chess.Board(game["fen"])
-    if board.is_game_over():
-        game["status"] = f"DONE ({board.result()})"
-        return jsonify({"ok": True, "game": game})
-
-    move, decision = choose_move(board)
-    apply_move_and_record(game, move, decision)
-    return jsonify({"ok": True, "game": game})
-
-@app.route("/api/games/<game_id>/reset", methods=["POST"])
-@require_pin
-def reset_game(game_id):
-    game = active_games.get(game_id)
-    if not game:
-        return jsonify({"error": "Game not found"}), 404
-
-    if game_id in SAMPLE_GAMES:
-        template = SAMPLE_GAMES[game_id]
-        active_games[game_id] = dict(template, history=list(template["history"]))
-    else:
-        game["fen"] = game.get("initial_fen", chess.STARTING_FEN)
-        game["status"] = "LIVE"
-        game["last_move"] = "None"
-        game["history"] = []
-        game["eval_cp"] = 20
-        game["eval_text"] = "+0.2"
-    return jsonify({"ok": True, "game": active_games[game_id]})
 
 @app.route("/api/config", methods=["POST"])
 @require_pin
-def update_config():
-    data = request.get_json(silent=True) or {}
-    if "elo" in data:
-        set_engine_elo(data["elo"])
-    if "blunder_rate" in data:
-        bot_config["blunder_rate"] = max(0.0, min(1.0, float(data["blunder_rate"])))
-    return jsonify({
-        "ok": True,
-        "target_elo": bot_config["target_elo"],
-        "blunder_rate": bot_config["blunder_rate"],
-    })
+def api_config():
+    payload = request.get_json(silent=True) or {}
+    if "target_elo" in payload:
+        set_engine_elo(payload["target_elo"])
+    if "blunder_rate" in payload:
+        bot_config["blunder_rate"] = max(0.0, min(0.8, float(payload["blunder_rate"])))
+    if "unrated_only" in payload:
+        bot_config["unrated_only"] = bool(payload["unrated_only"])
+    if "auto_accept" in payload:
+        bot_config["auto_accept"] = bool(payload["auto_accept"])
+    if "manual_control" in payload:
+        bot_config["manual_control"] = bool(payload["manual_control"])
+    return jsonify({"ok": True, "config": bot_config})
+
+
+@app.route("/api/games/<game_id>/step", methods=["POST"])
+@require_pin
+def api_step_game(game_id):
+    game = active_games.get(game_id)
+    if not game:
+        return jsonify({"error": "Game not found"}), 404
+    board = chess.Board(game["fen"])
+    if not board.is_game_over():
+        move, tag = choose_move(board)
+        apply_move_and_record(game, move, tag)
+    return jsonify({"ok": True, "game": game})
+
+
+@app.route("/api/games/<game_id>/reset", methods=["POST"])
+@require_pin
+def api_reset_game(game_id):
+    if game_id in SAMPLE_GAMES:
+        active_games[game_id] = dict(SAMPLE_GAMES[game_id], history=list(SAMPLE_GAMES[game_id]["history"]))
+    return jsonify({"ok": True})
+
 
 if __name__ == "__main__":
+    threading.Thread(target=chesscom_worker, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
-
