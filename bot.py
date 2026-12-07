@@ -34,7 +34,7 @@ bot_config = {
     "unrated_only": UNRATED_ONLY,
     "auto_accept": True,
     "manual_control": False,  # When True, pauses automated moves so you can solve CAPTCHAs cleanly
-    "browser_enabled": bool(CHESSCOM_SESSION_B64),  # On-demand Chromium toggle to stay under 512MB RAM
+    "browser_enabled": False,  # On-demand Chromium toggle to stay under 512MB RAM
 }
 
 # Telemetry status shared between Playwright worker and /dash UI
