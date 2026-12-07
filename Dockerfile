@@ -37,7 +37,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Install only Chromium (skips Firefox/WebKit to save image size and build time)
-RUN playwright install chromium
+RUN playwright install chromium firefox
 
 COPY . .
 

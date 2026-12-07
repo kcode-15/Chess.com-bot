@@ -987,7 +987,8 @@ DASHBOARD_HTML = """
           blunder_rate: parseInt(blunderSlider.value, 10) / 100,
           unrated_only: document.getElementById("unrated-toggle").checked,
           auto_accept: document.getElementById("accept-toggle").checked,
-          manual_control: document.getElementById("manual-toggle").checked
+          manual_control: document.getElementById("manual-toggle").checked,
+        browser_engine: document.getElementById("browser-engine").value
         })
       });
       refreshState();
@@ -1145,6 +1146,11 @@ def api_config():
         bot_config["auto_accept"] = bool(payload["auto_accept"])
     if "manual_control" in payload:
         bot_config["manual_control"] = bool(payload["manual_control"])
+    if "browser_engine" in payload:
+        engine = str(payload["browser_engine"]).lower()
+        if engine in ("chromium", "firefox"):
+            bot_config["browser_engine"] = engine
+            bot_config["browser_enabled"] = False
     if "browser_enabled" in payload:
         bot_config["browser_enabled"] = bool(payload["browser_enabled"])
     return jsonify({"ok": True, "config": bot_config})
