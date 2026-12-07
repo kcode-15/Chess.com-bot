@@ -32,12 +32,13 @@ bot_config = {
     "unrated_only": UNRATED_ONLY,
     "auto_accept": True,
     "manual_control": False,  # When True, pauses automated moves so you can solve CAPTCHAs cleanly
+    "browser_enabled": bool(CHESSCOM_SESSION_B64),  # On-demand Chromium toggle to stay under 512MB RAM
 }
 
 # Telemetry status shared between Playwright worker and /dash UI
 worker_status = {
-    "state": "STARTING",
-    "detail": "Booting Chromium browser...",
+    "state": "STANDBY",
+    "detail": "Browser stopped (Click 'Start Browser' on /dash to save RAM)",
     "current_game_id": None,
     "games_played": 0,
     "exported_session_b64": "",
@@ -69,10 +70,10 @@ SAMPLE_GAMES = {
 
 active_games = {k: dict(v, history=list(v["history"])) for k, v in SAMPLE_GAMES.items()}
 
-# Boot Stockfish UCI chess engine
+# Boot Stockfish UCI chess engine with a compact 16MB hash to conserve Render RAM
 engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
 engine.configure({
-    "Hash": 32,
+    "Hash": 16,
     "Threads": 1,
     "UCI_LimitStrength": True,
     "UCI_Elo": 1500,
@@ -188,7 +189,7 @@ def apply_move_and_record(game: dict, move: chess.Move, tag: str):
         game["status"] = f"DONE ({board.result()})"
 
 
-# --- INTERACTIVE PLAYWRIGHT BROWSER WORKER ---
+# --- LOW-MEMORY INTERACTIVE PLAYWRIGHT BROWSER WORKER ---
 
 def load_session_file() -> str | None:
     """Decodes CHESSCOM_SESSION_B64 environment variable into a Playwright storage_state file."""
@@ -259,7 +260,6 @@ def execute_dom_move(page, move: chess.Move):
     time.sleep(0.14)
     page.mouse.click(dst["x"], dst["y"])
 
-    # Handle pawn promotion dialog if applicable
     if move.promotion:
         time.sleep(0.25)
         promo_char = chess.piece_symbol(move.promotion).lower()
@@ -269,9 +269,9 @@ def execute_dom_move(page, move: chess.Move):
 
 
 def capture_viewport(page):
-    """Captures a compressed JPEG snapshot of the Chromium viewport for /dash live preview."""
+    """Captures a low-overhead JPEG snapshot of the 960x640 Chromium viewport."""
     try:
-        jpg = page.screenshot(type="jpeg", quality=62)
+        jpg = page.screenshot(type="jpeg", quality=45)
         with screenshot_lock:
             latest_screenshot["bytes"] = jpg
             latest_screenshot["ts"] = time.time()
@@ -289,7 +289,7 @@ def process_manual_commands(page, context):
             if action == "click":
                 x = float(cmd["x"])
                 y = float(cmd["y"])
-                page.mouse.move(x, y, steps=4)
+                page.mouse.move(x, y, steps=3)
                 page.mouse.click(x, y)
             elif action == "type":
                 text = cmd.get("text", "")
@@ -314,52 +314,74 @@ def process_manual_commands(page, context):
             worker_status["detail"] = f"Remote action note: {str(exc)[:70]}"
 
 
-def chesscom_worker():
-    """Main Playwright automation loop managing Chess.com games and live /dash browser streaming."""
+def run_browser_session():
+    """Runs a single low-memory Chromium session while bot_config['browser_enabled'] is True."""
     state_path = load_session_file()
+    worker_status["state"] = "BOOTING"
+    worker_status["detail"] = "Launching low-RAM Chromium instance..."
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
             args=[
                 "--no-sandbox",
+                "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-default-apps",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--mute-audio",
+                "--no-first-run",
+                "--renderer-process-limit=1",
+                "--js-flags=--max-old-space-size=192",
                 "--disable-blink-features=AutomationControlled",
             ],
         )
-        ctx_kwargs = {
-            "viewport": {"width": 1280, "height": 800},
-            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        }
-        if state_path:
-            ctx_kwargs["storage_state"] = state_path
+        try:
+            ctx_kwargs = {
+                "viewport": {"width": 960, "height": 640},
+                "device_scale_factor": 1,
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            }
+            if state_path:
+                ctx_kwargs["storage_state"] = state_path
 
-        context = browser.new_context(**ctx_kwargs)
-        page = context.new_page()
+            context = browser.new_context(**ctx_kwargs)
+            page = context.new_page()
 
-        start_url = "https://www.chess.com/play/online" if state_path else "https://www.chess.com/login"
-        page.goto(start_url, wait_until="domcontentloaded")
-        worker_status["state"] = "ONLINE"
-        worker_status["detail"] = "Browser ready (Use Live Browser Preview below for CAPTCHA/Login)"
-        capture_viewport(page)
+            # Block heavy media/fonts to prevent Render 512MB OOM crashes
+            page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in ("media", "font")
+                else route.continue_(),
+            )
 
-        while True:
-            try:
-                # 1. Always process remote user interactions from /dash first
+            start_url = "https://www.chess.com/play/online" if state_path else "https://www.chess.com/login"
+            page.goto(start_url, wait_until="domcontentloaded", timeout=25000)
+            worker_status["state"] = "ONLINE"
+            worker_status["detail"] = "Browser ready (Use Live Preview below for CAPTCHA/Login)"
+            capture_viewport(page)
+
+            last_capture = 0.0
+            while bot_config["browser_enabled"]:
                 process_manual_commands(page, context)
 
-                # 2. Update live browser screenshot frame
-                capture_viewport(page)
+                now = time.time()
+                if now - last_capture >= 1.5:
+                    capture_viewport(page)
+                    last_capture = now
 
-                # 3. Skip automated game logic if user paused automation for CAPTCHA/login
                 if bot_config["manual_control"]:
                     worker_status["state"] = "MANUAL"
                     worker_status["detail"] = "Manual Remote Control active (Bot moves paused)"
-                    time.sleep(0.35)
+                    time.sleep(0.4)
                     continue
 
-                # 4. Handle incoming direct challenges
                 if bot_config["auto_accept"]:
                     accept_btn = page.locator("button:has-text('Accept')").first
                     if accept_btn.is_visible():
@@ -375,7 +397,6 @@ def chesscom_worker():
                             worker_status["detail"] = "Accepted challenge, entering game..."
                             time.sleep(1.2)
 
-                # 5. Play active live game
                 if "/game/live/" in page.url:
                     game_id = page.url.split("/game/live/")[-1].split("?")[0]
                     worker_status["state"] = "IN_GAME"
@@ -412,13 +433,35 @@ def chesscom_worker():
                         worker_status["games_played"] += 1
                     worker_status["state"] = "ONLINE"
                     worker_status["current_game_id"] = None
-                    worker_status["detail"] = "Listening on Chess.com (Click preview below to solve CAPTCHAs)"
+                    worker_status["detail"] = "Listening on Chess.com (Click preview to solve CAPTCHAs)"
 
-                time.sleep(0.45)
-            except Exception as exc:
-                worker_status["state"] = "RECOVERING"
-                worker_status["detail"] = f"Worker note: {str(exc)[:80]}"
-                time.sleep(2)
+                time.sleep(0.5)
+        finally:
+            try:
+                browser.close()
+            except Exception:
+                pass
+            with screenshot_lock:
+                latest_screenshot["bytes"] = b""
+                latest_screenshot["url"] = "about:blank"
+
+
+def chesscom_worker():
+    """Supervisor loop starting or stopping Chromium on demand without crashing Flask."""
+    while True:
+        if not bot_config["browser_enabled"]:
+            worker_status["state"] = "STANDBY"
+            worker_status["current_game_id"] = None
+            worker_status["detail"] = "Browser stopped (Click 'Start Browser' to launch)"
+            time.sleep(1.0)
+            continue
+
+        try:
+            run_browser_session()
+        except Exception as exc:
+            worker_status["state"] = "RECOVERING"
+            worker_status["detail"] = f"Browser restarted after error: {str(exc)[:75]}"
+            time.sleep(3.0)
 
 
 # --- WEB ROUTES & REDESIGNED DASHBOARD ---
@@ -498,6 +541,7 @@ DASHBOARD_HTML = """
       --muted: #a1a1aa;
       --accent: #10b981;
       --warn: #f59e0b;
+      --danger: #ef4444;
     }
     * { box-sizing: border-box; }
     body {
@@ -552,6 +596,7 @@ DASHBOARD_HTML = """
       font-weight: 600; font-size: 0.83rem; cursor: pointer; margin-top: 6px;
     }
     .btn-primary { background: var(--accent); color: #052e16; }
+    .btn-danger { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
     .btn-secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
     .btn-secondary:hover { border-color: #52525b; }
     .btn-inline { width: auto; margin-top: 0; padding: 8px 12px; }
@@ -565,11 +610,15 @@ DASHBOARD_HTML = """
       color: var(--text); border-radius: 8px; padding: 8px 10px; font-size: 0.82rem;
     }
     .viewport-frame {
-      position: relative; width: 100%; background: #000; border: 1px solid var(--border);
-      border-radius: 8px; overflow: hidden; cursor: crosshair;
+      position: relative; width: 100%; min-height: 280px; background: #09090b;
+      border: 1px solid var(--border); border-radius: 8px; overflow: hidden; cursor: crosshair;
+      display: grid; place-items: center;
     }
     .viewport-frame img {
       display: block; width: 100%; height: auto; user-select: none;
+    }
+    .viewport-placeholder {
+      color: var(--muted); font-size: 0.85rem; text-align: center; padding: 40px 20px;
     }
     .click-ripple {
       position: absolute; width: 18px; height: 18px; border-radius: 50%;
@@ -633,6 +682,20 @@ DASHBOARD_HTML = """
   <main class="layout">
     <div class="stack">
       <section class="card">
+        <h2>Browser Power & Session</h2>
+        <div style="display:flex;gap:8px;margin-bottom:10px;">
+          <button class="btn btn-primary" style="margin-top:0;" onclick="toggleBrowser(true)">Start Browser</button>
+          <button class="btn btn-danger" style="margin-top:0;" onclick="toggleBrowser(false)">Stop Browser</button>
+        </div>
+        <div class="toggle-row" style="border-color: rgba(245, 158, 11, 0.4);">
+          <span><strong>Manual Mode</strong> (Pause bot for CAPTCHA)</span>
+          <input type="checkbox" id="manual-toggle" onchange="saveConfig()" />
+        </div>
+        <button class="btn btn-secondary" onclick="exportSession()">Export Session Cookie (Base64)</button>
+        <textarea id="session-out" rows="2" placeholder="Click 'Export Session Cookie' after logging in to copy CHESSCOM_SESSION_B64..." style="margin-top:8px;font-family:monospace;font-size:0.72rem;" readonly></textarea>
+      </section>
+
+      <section class="card">
         <h2>Engine & Humanizer</h2>
         <div class="control-group">
           <div class="control-header">
@@ -650,11 +713,6 @@ DASHBOARD_HTML = """
           <input type="range" id="blunder-slider" min="0" max="50" step="1" value="12" />
         </div>
 
-        <div class="toggle-row" style="border-color: rgba(245, 158, 11, 0.4);">
-          <span><strong>Manual Mode</strong> (Pause bot for CAPTCHA)</span>
-          <input type="checkbox" id="manual-toggle" onchange="saveConfig()" />
-        </div>
-
         <div class="toggle-row">
           <span>Unrated Challenges Only</span>
           <input type="checkbox" id="unrated-toggle" checked />
@@ -666,8 +724,6 @@ DASHBOARD_HTML = """
         </div>
 
         <button class="btn btn-primary" onclick="saveConfig()">Apply Live Settings</button>
-        <button class="btn btn-secondary" onclick="exportSession()">Export Session Cookie (Base64)</button>
-        <textarea id="session-out" rows="2" placeholder="Click 'Export Session Cookie' after logging in to copy CHESSCOM_SESSION_B64..." style="margin-top:8px;font-family:monospace;font-size:0.72rem;" readonly></textarea>
       </section>
 
       <section class="card">
@@ -698,7 +754,7 @@ DASHBOARD_HTML = """
 
     <section class="card">
       <h2>
-        <span>Interactive Chromium Preview (Click anywhere to solve CAPTCHA / Login)</span>
+        <span>Interactive Chromium Preview (960×640 Low-RAM)</span>
         <span id="browser-url" style="font-family:monospace;font-size:0.72rem;color:#34d399;text-transform:none;"></span>
       </h2>
 
@@ -716,7 +772,8 @@ DASHBOARD_HTML = """
       </div>
 
       <div class="viewport-frame" id="viewport-frame" onclick="handleViewportClick(event)">
-        <img id="browser-screen" src="/api/browser/screen" alt="Live Browser Stream" />
+        <div class="viewport-placeholder" id="viewport-placeholder">Browser is in Standby mode. Click <strong>Start Browser</strong> on the left to launch Chromium.</div>
+        <img id="browser-screen" style="display:none;" alt="Live Browser Stream" />
       </div>
     </section>
   </main>
@@ -727,21 +784,31 @@ DASHBOARD_HTML = """
       p: "♟", n: "♞", b: "♝", r: "♜", q: "♛", k: "♚"
     };
 
+    let browserRunning = false;
     const eloSlider = document.getElementById("elo-slider");
     const blunderSlider = document.getElementById("blunder-slider");
     eloSlider.oninput = () => document.getElementById("elo-val").textContent = eloSlider.value;
     blunderSlider.oninput = () => document.getElementById("blunder-val").textContent = blunderSlider.value + "%";
 
-    // Live interactive browser click handler (scales click to 1280x800 Playwright viewport)
+    async function toggleBrowser(enabled) {
+      await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ browser_enabled: enabled })
+      });
+      refreshState();
+    }
+
+    // Translates clicks to 960x640 Playwright viewport coordinates
     async function handleViewportClick(e) {
+      if (!browserRunning) return;
       const frame = document.getElementById("viewport-frame");
       const rect = frame.getBoundingClientRect();
       const relX = (e.clientX - rect.left) / rect.width;
       const relY = (e.clientY - rect.top) / rect.height;
-      const targetX = Math.round(relX * 1280);
-      const targetY = Math.round(relY * 800);
+      const targetX = Math.round(relX * 960);
+      const targetY = Math.round(relY * 640);
 
-      // Visual click ripple feedback
       const ripple = document.createElement("div");
       ripple.className = "click-ripple";
       ripple.style.left = (e.clientX - rect.left) + "px";
@@ -754,7 +821,7 @@ DASHBOARD_HTML = """
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "click", x: targetX, y: targetY })
       });
-      setTimeout(refreshScreen, 350);
+      setTimeout(refreshScreen, 500);
     }
 
     async function browserType(pressEnter) {
@@ -766,7 +833,7 @@ DASHBOARD_HTML = """
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "type", text, enter: pressEnter })
       });
-      setTimeout(refreshScreen, 350);
+      setTimeout(refreshScreen, 500);
     }
 
     async function browserGoto(presetUrl) {
@@ -777,7 +844,7 @@ DASHBOARD_HTML = """
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "goto", url })
       });
-      setTimeout(refreshScreen, 800);
+      setTimeout(refreshScreen, 1000);
     }
 
     async function exportSession() {
@@ -786,12 +853,20 @@ DASHBOARD_HTML = """
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "export_session" })
       });
-      setTimeout(refreshState, 700);
+      setTimeout(refreshState, 900);
     }
 
     function refreshScreen() {
+      if (!browserRunning) return;
       const img = document.getElementById("browser-screen");
-      img.src = "/api/browser/screen?t=" + Date.now();
+      const placeholder = document.getElementById("viewport-placeholder");
+      const nextImg = new Image();
+      nextImg.onload = () => {
+        img.src = nextImg.src;
+        img.style.display = "block";
+        placeholder.style.display = "none";
+      };
+      nextImg.src = "/api/browser/screen?t=" + Date.now();
     }
 
     function renderBoard(fen) {
@@ -848,53 +923,61 @@ DASHBOARD_HTML = """
     let initializedControls = false;
 
     async function refreshState() {
-      const res = await fetch("/api/state");
-      if (!res.ok) return;
-      const data = await res.json();
+      try {
+        const res = await fetch("/api/state");
+        if (!res.ok) return;
+        const data = await res.json();
 
-      document.getElementById("worker-state").textContent = data.worker.state;
-      document.getElementById("worker-detail").textContent = data.worker.detail;
-      document.getElementById("browser-url").textContent = data.browser_url || "";
-      if (data.worker.exported_session_b64) {
-        document.getElementById("session-out").value = data.worker.exported_session_b64;
-      }
+        browserRunning = Boolean(data.config.browser_enabled);
+        if (!browserRunning) {
+          document.getElementById("browser-screen").style.display = "none";
+          document.getElementById("viewport-placeholder").style.display = "block";
+        }
 
-      const dot = document.getElementById("worker-dot");
-      dot.className = "dot" + (data.worker.state === "MANUAL" ? " manual" : "");
+        document.getElementById("worker-state").textContent = data.worker.state;
+        document.getElementById("worker-detail").textContent = data.worker.detail;
+        document.getElementById("browser-url").textContent = data.browser_url || "";
+        if (data.worker.exported_session_b64) {
+          document.getElementById("session-out").value = data.worker.exported_session_b64;
+        }
 
-      if (!initializedControls) {
-        eloSlider.value = data.config.target_elo;
-        document.getElementById("elo-val").textContent = data.config.target_elo;
-        const pct = Math.round(data.config.blunder_rate * 100);
-        blunderSlider.value = pct;
-        document.getElementById("blunder-val").textContent = pct + "%";
-        document.getElementById("unrated-toggle").checked = data.config.unrated_only;
-        document.getElementById("accept-toggle").checked = data.config.auto_accept;
-        document.getElementById("manual-toggle").checked = data.config.manual_control;
-        initializedControls = true;
-      }
+        const dot = document.getElementById("worker-dot");
+        dot.className = "dot" + (data.worker.state === "MANUAL" || data.worker.state === "STANDBY" ? " manual" : "");
 
-      const sel = document.getElementById("game-select");
-      const prev = sel.value;
-      const ids = Object.keys(data.games);
-      sel.innerHTML = ids.map(id => `<option value="${id}">${data.games[id].opponent} (${data.games[id].status})</option>`).join("");
-      if (prev && data.games[prev]) sel.value = prev;
-      else if (data.worker.current_game_id && data.games[data.worker.current_game_id]) sel.value = data.worker.current_game_id;
+        if (!initializedControls) {
+          eloSlider.value = data.config.target_elo;
+          document.getElementById("elo-val").textContent = data.config.target_elo;
+          const pct = Math.round(data.config.blunder_rate * 100);
+          blunderSlider.value = pct;
+          document.getElementById("blunder-val").textContent = pct + "%";
+          document.getElementById("unrated-toggle").checked = data.config.unrated_only;
+          document.getElementById("accept-toggle").checked = data.config.auto_accept;
+          document.getElementById("manual-toggle").checked = data.config.manual_control;
+          initializedControls = true;
+        }
 
-      const g = data.games[sel.value] || Object.values(data.games)[0];
-      if (g) {
-        renderBoard(g.fen);
-        document.getElementById("eval-text").textContent = g.eval_text;
-        document.getElementById("last-move").textContent = g.last_move;
-        document.getElementById("move-log").innerHTML = g.history.map(m =>
-          m.includes("??") ? `<span class="blunder-hit">${m}</span>` : m
-        ).join(" ");
-      }
+        const sel = document.getElementById("game-select");
+        const prev = sel.value;
+        const ids = Object.keys(data.games);
+        sel.innerHTML = ids.map(id => `<option value="${id}">${data.games[id].opponent} (${data.games[id].status})</option>`).join("");
+        if (prev && data.games[prev]) sel.value = prev;
+        else if (data.worker.current_game_id && data.games[data.worker.current_game_id]) sel.value = data.worker.current_game_id;
+
+        const g = data.games[sel.value] || Object.values(data.games)[0];
+        if (g) {
+          renderBoard(g.fen);
+          document.getElementById("eval-text").textContent = g.eval_text;
+          document.getElementById("last-move").textContent = g.last_move;
+          document.getElementById("move-log").innerHTML = g.history.map(m =>
+            m.includes("??") ? `<span class="blunder-hit">${m}</span>` : m
+          ).join(" ");
+        }
+      } catch (e) {}
     }
 
     refreshState();
-    setInterval(refreshState, 2000);
-    setInterval(refreshScreen, 900);
+    setInterval(refreshState, 2500);
+    setInterval(refreshScreen, 1600);
   </script>
 </body>
 </html>
@@ -974,6 +1057,8 @@ def api_config():
         bot_config["auto_accept"] = bool(payload["auto_accept"])
     if "manual_control" in payload:
         bot_config["manual_control"] = bool(payload["manual_control"])
+    if "browser_enabled" in payload:
+        bot_config["browser_enabled"] = bool(payload["browser_enabled"])
     return jsonify({"ok": True, "config": bot_config})
 
 
