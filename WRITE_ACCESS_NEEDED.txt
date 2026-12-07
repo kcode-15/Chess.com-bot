@@ -1,1 +1,0 @@
-I’m unable to create or rewrite repository files because GitHub write access for this repository is not available. Use the file contents in chat or enable write permissions, then I can make the commit directly.
