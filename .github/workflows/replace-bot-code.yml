@@ -43,6 +43,7 @@ jobs:
           browser_cmd_queue: queue.Queue = queue.Queue()
           latest_screenshot = {"bytes": b"", "ts": 0.0, "url": "about:blank"}
           screenshot_lock = threading.Lock()
+          frame_updated_event = threading.Event()
 
           # Live runtime configuration (editable from /dash)
           bot_config = {
@@ -288,32 +289,41 @@ jobs:
 
 
           def capture_viewport(page):
-              """Captures a low-overhead JPEG snapshot of the 960x640 Chromium viewport."""
+              """Captures a compressed JPEG snapshot of the 960x640 Chromium viewport and signals waiting clients."""
               try:
-                  jpg = page.screenshot(type="jpeg", quality=45)
+                  jpg = page.screenshot(type="jpeg", quality=52)
                   with screenshot_lock:
                       latest_screenshot["bytes"] = jpg
                       latest_screenshot["ts"] = time.time()
                       latest_screenshot["url"] = page.url
+                  frame_updated_event.set()
               except Exception:
                   pass
 
 
-          def process_manual_commands(page, context):
-              """Executes user mouse clicks, keyboard typing, navigation, or session exports queued from /dash."""
+          def process_manual_commands(page, context) -> bool:
+              """Executes user clicks, typing, scrolling, keys, navigation, or session exports from /dash."""
+              handled_any = False
               while not browser_cmd_queue.empty():
                   cmd = browser_cmd_queue.get_nowait()
                   action = cmd.get("action")
+                  handled_any = True
                   try:
                       if action == "click":
                           x = float(cmd["x"])
                           y = float(cmd["y"])
-                          page.mouse.move(x, y, steps=3)
-                          page.mouse.click(x, y)
+                          page.mouse.move(x, y, steps=5)
+                          time.sleep(0.05)
+                          page.mouse.down()
+                          time.sleep(0.06)
+                          page.mouse.up()
+                      elif action == "scroll":
+                          dy = int(cmd.get("dy", 260))
+                          page.mouse.wheel(0, dy)
                       elif action == "type":
                           text = cmd.get("text", "")
                           if text:
-                              page.keyboard.type(text, delay=35)
+                              page.keyboard.type(text, delay=25)
                           if cmd.get("enter"):
                               page.keyboard.press("Enter")
                       elif action == "key":
@@ -331,6 +341,11 @@ jobs:
                               worker_status["exported_session_b64"] = base64.b64encode(f.read()).decode("utf-8")
                   except Exception as exc:
                       worker_status["detail"] = f"Remote action note: {str(exc)[:70]}"
+
+              if handled_any:
+                  time.sleep(0.12)
+                  capture_viewport(page)
+              return handled_any
 
 
           def run_browser_session():
@@ -383,22 +398,24 @@ jobs:
                       start_url = "https://www.chess.com/play/online" if state_path else "https://www.chess.com/login"
                       page.goto(start_url, wait_until="domcontentloaded", timeout=25000)
                       worker_status["state"] = "ONLINE"
-                      worker_status["detail"] = "Browser ready (Use Live Preview below for CAPTCHA/Login)"
+                      worker_status["detail"] = "Browser ready (Click preview below to interact)"
                       capture_viewport(page)
 
                       last_capture = 0.0
                       while bot_config["browser_enabled"]:
-                          process_manual_commands(page, context)
+                          did_cmd = process_manual_commands(page, context)
 
                           now = time.time()
-                          if now - last_capture >= 1.5:
+                          if did_cmd:
+                              last_capture = now
+                          elif now - last_capture >= 1.1:
                               capture_viewport(page)
                               last_capture = now
 
                           if bot_config["manual_control"]:
                               worker_status["state"] = "MANUAL"
                               worker_status["detail"] = "Manual Remote Control active (Bot moves paused)"
-                              time.sleep(0.4)
+                              time.sleep(0.12)
                               continue
 
                           if bot_config["auto_accept"]:
@@ -452,9 +469,9 @@ jobs:
                                   worker_status["games_played"] += 1
                               worker_status["state"] = "ONLINE"
                               worker_status["current_game_id"] = None
-                              worker_status["detail"] = "Listening on Chess.com (Click preview to solve CAPTCHAs)"
+                              worker_status["detail"] = "Listening on Chess.com (Click preview to interact)"
 
-                          time.sleep(0.5)
+                          time.sleep(0.2)
                   finally:
                       try:
                           browser.close()
@@ -472,7 +489,7 @@ jobs:
                       worker_status["state"] = "STANDBY"
                       worker_status["current_game_id"] = None
                       worker_status["detail"] = "Browser stopped (Click 'Start Browser' to launch)"
-                      time.sleep(1.0)
+                      time.sleep(0.6)
                       continue
 
                   try:
@@ -480,7 +497,7 @@ jobs:
                   except Exception as exc:
                       worker_status["state"] = "RECOVERING"
                       worker_status["detail"] = f"Browser restarted after error: {str(exc)[:75]}"
-                      time.sleep(3.0)
+                      time.sleep(2.5)
 
 
           # --- WEB ROUTES & REDESIGNED DASHBOARD ---
@@ -618,23 +635,27 @@ jobs:
               .btn-danger { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
               .btn-secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
               .btn-secondary:hover { border-color: #52525b; }
-              .btn-inline { width: auto; margin-top: 0; padding: 8px 12px; }
+              .btn-inline { width: auto; margin-top: 0; padding: 7px 11px; font-size: 0.8rem; }
 
               /* Interactive Browser Viewport */
               .browser-toolbar {
-                display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+                display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; align-items: center;
               }
               .text-input {
                 flex: 1; min-width: 160px; background: #09090b; border: 1px solid var(--border);
-                color: var(--text); border-radius: 8px; padding: 8px 10px; font-size: 0.82rem;
+                color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 0.82rem;
               }
               .viewport-frame {
-                position: relative; width: 100%; min-height: 280px; background: #09090b;
-                border: 1px solid var(--border); border-radius: 8px; overflow: hidden; cursor: crosshair;
-                display: grid; place-items: center;
+                position: relative; width: 100%; min-height: 300px; background: #09090b;
+                border: 2px solid var(--border); border-radius: 8px; overflow: hidden; cursor: crosshair;
+                display: grid; place-items: center; outline: none;
+              }
+              .viewport-frame:focus {
+                border-color: var(--accent);
+                box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.25);
               }
               .viewport-frame img {
-                display: block; width: 100%; height: auto; user-select: none;
+                display: block; width: 100%; height: auto; user-select: none; pointer-events: none;
               }
               .viewport-placeholder {
                 color: var(--muted); font-size: 0.85rem; text-align: center; padding: 40px 20px;
@@ -643,7 +664,7 @@ jobs:
                 position: absolute; width: 18px; height: 18px; border-radius: 50%;
                 border: 2px solid #10b981; background: rgba(16,185,129,0.35);
                 transform: translate(-50%, -50%); pointer-events: none;
-                animation: fadeRipple 0.6s ease-out forwards;
+                animation: fadeRipple 0.55s ease-out forwards;
               }
               @keyframes fadeRipple {
                 from { opacity: 1; transform: translate(-50%, -50%) scale(0.6); }
@@ -773,26 +794,34 @@ jobs:
 
               <section class="card">
                 <h2>
-                  <span>Interactive Chromium Preview (960×640 Low-RAM)</span>
+                  <span>Interactive Chromium Preview (Click & Type Directly)</span>
                   <span id="browser-url" style="font-family:monospace;font-size:0.72rem;color:#34d399;text-transform:none;"></span>
                 </h2>
 
                 <div class="browser-toolbar">
-                  <input type="text" id="nav-url" class="text-input" placeholder="https://www.chess.com/play/online" />
+                  <input type="text" id="nav-url" class="text-input" placeholder="https://www.chess.com/play/online" onkeydown="if(event.key==='Enter') browserGoto()" />
                   <button class="btn btn-secondary btn-inline" onclick="browserGoto()">Go</button>
-                  <button class="btn btn-secondary btn-inline" onclick="browserGoto('https://www.chess.com/login')">Login Page</button>
-                  <button class="btn btn-secondary btn-inline" onclick="browserGoto('https://www.chess.com/play/online')">Play Lobby</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserGoto('https://www.chess.com/login')">Login</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserGoto('https://www.chess.com/play/online')">Lobby</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserScroll(-280)" title="Scroll Up">↑ Scroll</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserScroll(280)" title="Scroll Down">↓ Scroll</button>
                 </div>
 
                 <div class="browser-toolbar">
-                  <input type="text" id="type-input" class="text-input" placeholder="Type text into focused browser input (e.g. username or password)..." onkeydown="if(event.key==='Enter') browserType(true)" />
+                  <input type="text" id="type-input" class="text-input" placeholder="Type text into focused input (or click preview & type directly)..." onkeydown="if(event.key==='Enter') browserType(true)" />
                   <button class="btn btn-primary btn-inline" onclick="browserType(false)">Type</button>
-                  <button class="btn btn-secondary btn-inline" onclick="browserType(true)">Type + Enter</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserType(true)">Enter</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserKey('Backspace')">⌫</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserKey('Tab')">Tab</button>
+                  <button class="btn btn-secondary btn-inline" onclick="browserKey('Escape')">Esc</button>
                 </div>
 
-                <div class="viewport-frame" id="viewport-frame" onclick="handleViewportClick(event)">
+                <div class="viewport-frame" id="viewport-frame" tabindex="0" onclick="handleViewportClick(event)" onwheel="handleViewportWheel(event)" onkeydown="handleViewportKeydown(event)">
                   <div class="viewport-placeholder" id="viewport-placeholder">Browser is in Standby mode. Click <strong>Start Browser</strong> on the left to launch Chromium.</div>
                   <img id="browser-screen" style="display:none;" alt="Live Browser Stream" />
+                </div>
+                <div style="font-size:0.74rem;color:var(--muted);margin-top:8px;">
+                  Tip: Click inside the preview frame (green outline) to type directly with your keyboard or scroll with your mouse wheel.
                 </div>
               </section>
             </main>
@@ -804,10 +833,21 @@ jobs:
               };
 
               let browserRunning = false;
+              let screenLoading = false;
               const eloSlider = document.getElementById("elo-slider");
               const blunderSlider = document.getElementById("blunder-slider");
               eloSlider.oninput = () => document.getElementById("elo-val").textContent = eloSlider.value;
               blunderSlider.oninput = () => document.getElementById("blunder-val").textContent = blunderSlider.value + "%";
+
+              async function sendBrowserCmd(payload) {
+                if (!browserRunning) return;
+                await fetch("/api/browser/action", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify(payload)
+                });
+                refreshScreen();
+              }
 
               async function toggleBrowser(enabled) {
                 await fetch("/api/config", {
@@ -820,8 +860,9 @@ jobs:
 
               // Translates clicks to 960x640 Playwright viewport coordinates
               async function handleViewportClick(e) {
-                if (!browserRunning) return;
                 const frame = document.getElementById("viewport-frame");
+                frame.focus();
+                if (!browserRunning) return;
                 const rect = frame.getBoundingClientRect();
                 const relX = (e.clientX - rect.left) / rect.width;
                 const relY = (e.clientY - rect.top) / rect.height;
@@ -833,50 +874,63 @@ jobs:
                 ripple.style.left = (e.clientX - rect.left) + "px";
                 ripple.style.top = (e.clientY - rect.top) + "px";
                 frame.appendChild(ripple);
-                setTimeout(() => ripple.remove(), 650);
+                setTimeout(() => ripple.remove(), 550);
 
-                await fetch("/api/browser/action", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "click", x: targetX, y: targetY })
-                });
-                setTimeout(refreshScreen, 500);
+                await sendBrowserCmd({ action: "click", x: targetX, y: targetY });
+              }
+
+              let wheelTimer = null;
+              function handleViewportWheel(e) {
+                if (!browserRunning) return;
+                e.preventDefault();
+                clearTimeout(wheelTimer);
+                wheelTimer = setTimeout(() => {
+                  sendBrowserCmd({ action: "scroll", dy: Math.round(e.deltaY) });
+                }, 80);
+              }
+
+              // Direct keyboard forwarding when viewport frame is focused
+              function handleViewportKeydown(e) {
+                if (!browserRunning) return;
+                const special = ["Backspace", "Tab", "Enter", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete"];
+                if (special.includes(e.key)) {
+                  e.preventDefault();
+                  sendBrowserCmd({ action: "key", key: e.key });
+                } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+                  e.preventDefault();
+                  sendBrowserCmd({ action: "type", text: e.key, enter: false });
+                }
+              }
+
+              async function browserScroll(dy) {
+                await sendBrowserCmd({ action: "scroll", dy });
+              }
+
+              async function browserKey(key) {
+                await sendBrowserCmd({ action: "key", key });
               }
 
               async function browserType(pressEnter) {
                 const box = document.getElementById("type-input");
                 const text = box.value;
                 box.value = "";
-                await fetch("/api/browser/action", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "type", text, enter: pressEnter })
-                });
-                setTimeout(refreshScreen, 500);
+                await sendBrowserCmd({ action: "type", text, enter: pressEnter });
               }
 
               async function browserGoto(presetUrl) {
                 const url = presetUrl || document.getElementById("nav-url").value;
                 if (!url) return;
-                await fetch("/api/browser/action", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "goto", url })
-                });
-                setTimeout(refreshScreen, 1000);
+                await sendBrowserCmd({ action: "goto", url });
               }
 
               async function exportSession() {
-                await fetch("/api/browser/action", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({ action: "export_session" })
-                });
-                setTimeout(refreshState, 900);
+                await sendBrowserCmd({ action: "export_session" });
+                setTimeout(refreshState, 500);
               }
 
               function refreshScreen() {
-                if (!browserRunning) return;
+                if (!browserRunning || screenLoading) return;
+                screenLoading = true;
                 const img = document.getElementById("browser-screen");
                 const placeholder = document.getElementById("viewport-placeholder");
                 const nextImg = new Image();
@@ -884,7 +938,9 @@ jobs:
                   img.src = nextImg.src;
                   img.style.display = "block";
                   placeholder.style.display = "none";
+                  screenLoading = false;
                 };
+                nextImg.onerror = () => { screenLoading = false; };
                 nextImg.src = "/api/browser/screen?t=" + Date.now();
               }
 
@@ -996,7 +1052,7 @@ jobs:
 
               refreshState();
               setInterval(refreshState, 2500);
-              setInterval(refreshScreen, 1600);
+              setInterval(refreshScreen, 1200);
             </script>
           </body>
           </html>
@@ -1045,7 +1101,10 @@ jobs:
           @require_pin
           def api_browser_action():
               payload = request.get_json(silent=True) or {}
+              frame_updated_event.clear()
               browser_cmd_queue.put(payload)
+              # Wait briefly for Playwright to execute the action and capture an updated frame
+              frame_updated_event.wait(timeout=1.2)
               return jsonify({"ok": True})
 
 
@@ -1115,10 +1174,9 @@ jobs:
           if git diff --staged --quiet; then
             echo "No changes to commit."
           else
-            git commit -m "Replace bot.py with low-RAM interactive browser preview and blunder engine"
+            git commit -m "Improve browser preview responsiveness, scrolling, and keyboard forwarding"
             git push
           fi
-
 
 
 
