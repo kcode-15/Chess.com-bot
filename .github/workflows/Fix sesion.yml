@@ -3,7 +3,7 @@ name: Fix Chess.com cookie session loading
 on:
   push:
     paths:
-      - .github/workflows/fix-session-cookies.yml
+      - .github/workflows/Fix sesion.yml
   workflow_dispatch:
 
 permissions:
@@ -27,107 +27,99 @@ jobs:
           path = Path("bot.py")
           source = path.read_text(encoding="utf-8")
 
-          old_imports = "import base64\nimport os\n"
-          new_imports = "import base64\nimport json\nimport os\n"
           if "import json\n" not in source:
-              if source.count(old_imports) != 1:
+              expected_import = "import base64\nimport os\n"
+              if source.count(expected_import) != 1:
                   raise SystemExit("Could not find the expected imports exactly once")
-              source = source.replace(old_imports, new_imports, 1)
+              source = source.replace(
+                  expected_import,
+                  "import base64\nimport json\nimport os\n",
+                  1,
+              )
 
-          old_loader = '''def load_session_file() -> str | None:
-              """Decodes CHESSCOM_SESSION_B64 environment variable into a Playwright storage_state file."""
-              if not CHESSCOM_SESSION_B64:
-                  return None
-              path = "/tmp/chesscom_state.json"
-              with open(path, "wb") as f:
-                  f.write(base64.b64decode(CHESSCOM_SESSION_B64))
-              return path
-          '''
-          new_loader = '''def load_session_data():
-              """Decodes CHESSCOM_SESSION_B64 into cookies or Playwright storage state."""
-              if not CHESSCOM_SESSION_B64:
-                  return None
-
-              try:
-                  decoded = base64.b64decode(CHESSCOM_SESSION_B64).decode("utf-8")
-                  data = json.loads(decoded)
-              except (ValueError, UnicodeDecodeError):
-                  return None
-
-              # Accept either a raw cookies array or a full Playwright state object.
-              if isinstance(data, list) and all(isinstance(cookie, dict) for cookie in data):
-                  return data
-              if (
-                  isinstance(data, dict)
-                  and isinstance(data.get("cookies"), list)
-                  and isinstance(data.get("origins", []), list)
-              ):
-                  return data
-              return None
-          '''
           if "def load_session_file()" in source:
-              if source.count(old_loader) != 1:
-                  raise SystemExit("Could not find the expected session loader exactly once")
-              source = source.replace(old_loader, new_loader, 1)
+              loader_start = source.index("def load_session_file()")
+              loader_end = source.index("\n\ndef parse_dom_board", loader_start)
+              new_loader = "\n".join([
+                  "def load_session_data():",
+                  '    """Decodes CHESSCOM_SESSION_B64 into cookies or Playwright storage state."""',
+                  "    if not CHESSCOM_SESSION_B64:",
+                  "        return None",
+                  "",
+                  "    try:",
+                  '        decoded = base64.b64decode(CHESSCOM_SESSION_B64).decode("utf-8")',
+                  "        data = json.loads(decoded)",
+                  "    except Exception:",
+                  "        return None",
+                  "",
+                  "    # Accept a raw cookies array or a full Playwright storage-state object.",
+                  "    if isinstance(data, list) and all(isinstance(cookie, dict) for cookie in data):",
+                  "        return data",
+                  "    if (",
+                  "        isinstance(data, dict)",
+                  '        and isinstance(data.get("cookies"), list)',
+                  '        and isinstance(data.get("origins", []), list)',
+                  "    ): ",
+                  "        return data",
+                  "    return None",
+              ]) + "\n"
+              source = source[:loader_start] + new_loader + source[loader_end:]
           elif "def load_session_data()" not in source:
               raise SystemExit("Could not find the session loader to update")
 
-          old_setup = '''    state_path = load_session_file()
-    worker_status["state"] = "BOOTING"
-    worker_status["detail"] = "Launching low-RAM Chromium instance..."
-'''
-          new_setup = '''    session_data = load_session_data()
-    worker_status["state"] = "BOOTING"
-    worker_status["detail"] = "Launching low-RAM Chromium instance..."
-    session_loaded = False
-'''
-          if "state_path = load_session_file()" in source:
-              if source.count(old_setup) != 1:
-                  raise SystemExit("Could not find the expected browser session setup exactly once")
-              source = source.replace(old_setup, new_setup, 1)
+          source = source.replace(
+              "    state_path = load_session_file()\n",
+              "    session_data = load_session_data()\n",
+              1,
+          )
+          source = source.replace(
+              '    worker_status["detail"] = "Launching low-RAM Chromium instance..."\n',
+              '    worker_status["detail"] = "Launching low-RAM Chromium instance..."\n'
+              "    session_loaded = False\n",
+              1,
+          )
 
-          old_context = '''            if state_path:
-                ctx_kwargs["storage_state"] = state_path
-
-            context = browser.new_context(**ctx_kwargs)
-            page = context.new_page()
-'''
-          new_context = '''            if isinstance(session_data, dict):
-                ctx_kwargs["storage_state"] = session_data
-
-            context = browser.new_context(**ctx_kwargs)
-            if isinstance(session_data, dict):
-                session_loaded = True
-            elif isinstance(session_data, list) and session_data:
-                try:
-                    context.add_cookies(session_data)
-                    session_loaded = True
-                    worker_status["detail"] = "Chess.com cookies loaded"
-                except Exception as exc:
-                    worker_status["detail"] = f"Cookie load failed: {str(exc)[:70]}"
-
-            page = context.new_page()
-'''
-          if "if state_path:" in source:
-              if source.count(old_context) != 1:
-                  raise SystemExit("Could not find the expected Playwright context setup exactly once")
+          old_context = (
+              "            if state_path:\n"
+              '                ctx_kwargs["storage_state"] = state_path\n'
+              "\n"
+              "            context = browser.new_context(**ctx_kwargs)\n"
+              "            page = context.new_page()\n"
+          )
+          new_context = (
+              "            if isinstance(session_data, dict):\n"
+              '                ctx_kwargs["storage_state"] = session_data\n'
+              "\n"
+              "            context = browser.new_context(**ctx_kwargs)\n"
+              "            if isinstance(session_data, dict):\n"
+              "                session_loaded = True\n"
+              "            elif isinstance(session_data, list) and session_data:\n"
+              "                try:\n"
+              "                    context.add_cookies(session_data)\n"
+              "                    session_loaded = True\n"
+              '                    worker_status["detail"] = "Chess.com cookies loaded"\n'
+              "                except Exception as exc:\n"
+              '                    worker_status["detail"] = f"Cookie load failed: {str(exc)[:70]}"\n'
+              "\n"
+              "            page = context.new_page()\n"
+          )
+          if old_context in source:
               source = source.replace(old_context, new_context, 1)
 
-          old_url = '''            start_url = "https://www.chess.com/play/online" if state_path else "https://www.chess.com/login"
-'''
-          new_url = '''            start_url = (
-                "https://www.chess.com/play/online"
-                if session_loaded
-                else "https://www.chess.com/login"
-            )
-'''
-          if "if state_path else" in source:
-              if source.count(old_url) != 1:
-                  raise SystemExit("Could not find the expected start URL expression exactly once")
-              source = source.replace(old_url, new_url, 1)
+          source = source.replace(
+              '            start_url = "https://www.chess.com/play/online" if state_path else "https://www.chess.com/login"\n',
+              '            start_url = (\n'
+              '                "https://www.chess.com/play/online"\n'
+              "                if session_loaded\n"
+              '                else "https://www.chess.com/login"\n'
+              "            )\n",
+              1,
+          )
 
           if "load_session_file" in source or "state_path" in source:
               raise SystemExit("Old storage-state path references remain; refusing partial update")
+          if "context.add_cookies(session_data)" not in source:
+              raise SystemExit("Cookie loading code was not inserted; refusing partial update")
 
           compile(source, str(path), "exec")
           path.write_text(source, encoding="utf-8")
@@ -138,13 +130,15 @@ jobs:
           PY
 
       - name: Commit and push the verified fix
+        shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add bot.py bot.py.tmp-import
+          git add -A bot.py .github/workflows
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
             git commit -m "Fix cookie-array session loading"
             git push
           fi
+
